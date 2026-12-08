@@ -8,6 +8,8 @@ When a message consumer fails to process a message, the message broker routes it
 
 message-resender automates this: for each `ResendPolicy` custom resource, the operator periodically drains the corresponding DLQ and republishes messages to the origin queue. It tracks drain results in the resource status and exposes Prometheus metrics.
 
+A message is removed from the DLQ only after the broker has accepted the republished copy. If the origin queue is missing or rejects the message, the message stays in the DLQ, the drain stops, and the `ResendPolicy` reports `Ready=False` with reason `DrainFailed`.
+
 ### Supported brokers
 
 | Broker | Flag | DLQ model |

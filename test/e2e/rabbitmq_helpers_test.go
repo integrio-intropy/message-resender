@@ -58,6 +58,14 @@ func declareQueue(podName, queueName string) {
 	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to declare queue %s", queueName)
 }
 
+// declareQueueWithArgs declares a durable queue with the given queue
+// arguments, passed as a JSON object (e.g. {"x-max-length":1}).
+func declareQueueWithArgs(podName, queueName, argsJSON string) {
+	_, err := rabbitmqAdmin(podName, "declare", "queue", fmt.Sprintf("name=%s", queueName), "durable=true",
+		fmt.Sprintf("arguments=%s", argsJSON))
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to declare queue %s", queueName)
+}
+
 // publishMessages publishes count test messages to the given queue.
 func publishMessages(podName, queueName string, count int) {
 	for i := range count {
@@ -69,34 +77,41 @@ func publishMessages(podName, queueName string, count int) {
 	}
 }
 
-// getQueueMessageCount returns the number of messages in a queue using the management HTTP API.
-func getQueueMessageCount(podName, queueName string) int {
+// listQueues returns the message count of every queue, keyed by queue name.
+// It uses rabbitmqctl, which ships with every RabbitMQ image and reports
+// current counts without the management API's statistics delay.
+func listQueues(podName string) map[string]int {
 	cmd := exec.Command("kubectl", "exec", podName, "-n", namespace, "--",
-		"curl", "-s", "-u", "guest:guest",
-		fmt.Sprintf("http://localhost:15672/api/queues/%%2f/%s", queueName),
+		"rabbitmqctl", "list_queues", "--quiet", "--formatter", "json", "name", "messages",
 	)
 	output, err := utils.Run(cmd)
-	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to query queue %s", queueName)
+	ExpectWithOffset(2, err).NotTo(HaveOccurred(), "Failed to list queues")
 
-	var result struct {
-		Messages int `json:"messages"`
+	var queues []struct {
+		Name     string `json:"name"`
+		Messages int    `json:"messages"`
 	}
-	ExpectWithOffset(1, json.Unmarshal([]byte(output), &result)).To(Succeed(), "Failed to parse queue info for %s", queueName)
-	return result.Messages
+	ExpectWithOffset(2, json.Unmarshal([]byte(output), &queues)).To(Succeed(), "Failed to parse queue list")
+
+	counts := make(map[string]int, len(queues))
+	for _, q := range queues {
+		counts[q.Name] = q.Messages
+	}
+	return counts
+}
+
+// getQueueMessageCount returns the number of messages in a queue.
+func getQueueMessageCount(podName, queueName string) int {
+	counts := listQueues(podName)
+	count, ok := counts[queueName]
+	ExpectWithOffset(1, ok).To(BeTrue(), "Queue %s does not exist", queueName)
+	return count
 }
 
 // queueExists checks whether a queue exists in RabbitMQ.
 func queueExists(podName, queueName string) bool {
-	cmd := exec.Command("kubectl", "exec", podName, "-n", namespace, "--",
-		"curl", "-s", "-o", "/dev/null", "-w", "%{http_code}",
-		"-u", "guest:guest",
-		fmt.Sprintf("http://localhost:15672/api/queues/%%2f/%s", queueName),
-	)
-	output, err := utils.Run(cmd)
-	if err != nil {
-		return false
-	}
-	return strings.TrimSpace(output) == "200"
+	_, ok := listQueues(podName)[queueName]
+	return ok
 }
 
 // deleteQueue deletes a queue from RabbitMQ.
@@ -142,6 +157,21 @@ func waitForResendPolicyReady(name, ns string) {
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(strings.TrimSpace(output)).To(Equal("True"),
 			"ResendPolicy %s not Ready", name)
+	}, 60*time.Second, 2*time.Second).Should(Succeed())
+}
+
+// waitForResendPolicyCondition polls until the ResendPolicy's Ready condition
+// has the given status and reason.
+func waitForResendPolicyCondition(name, ns, status, reason string) {
+	Eventually(func(g Gomega) {
+		cmd := exec.Command("kubectl", "get", "resendpolicy", name,
+			"-n", ns,
+			"-o", "jsonpath={.status.conditions[?(@.type=='Ready')].status} {.status.conditions[?(@.type=='Ready')].reason}",
+		)
+		output, err := utils.Run(cmd)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(strings.TrimSpace(output)).To(Equal(status+" "+reason),
+			"ResendPolicy %s Ready condition", name)
 	}, 60*time.Second, 2*time.Second).Should(Succeed())
 }
 

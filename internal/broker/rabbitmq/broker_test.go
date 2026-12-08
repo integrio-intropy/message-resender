@@ -3,6 +3,7 @@ package rabbitmq
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -58,15 +59,28 @@ func (m *mockGetter) Get(_ string, _ bool) (amqp.Delivery, bool, error) {
 
 type mockPublisher struct {
 	published []amqp.Publishing
+	queues    []string
 	err       error
 }
 
-func (m *mockPublisher) Publish(_, _ string, _, _ bool, msg amqp.Publishing) error {
+func (m *mockPublisher) Publish(_ context.Context, queue string, msg amqp.Publishing) error {
+	m.queues = append(m.queues, queue)
 	if m.err != nil {
 		return m.err
 	}
 	m.published = append(m.published, msg)
 	return nil
+}
+
+// cancellingPublisher simulates the reconcile context being cancelled while
+// a publish waits for its confirm.
+type cancellingPublisher struct {
+	cancel context.CancelFunc
+}
+
+func (p *cancellingPublisher) Publish(ctx context.Context, _ string, _ amqp.Publishing) error {
+	p.cancel()
+	return ctx.Err()
 }
 
 // --- helpers ---
@@ -185,7 +199,7 @@ func TestDrain_StopsAtBoundaryMessage(t *testing.T) {
 	}
 }
 
-func TestDrain_PublishFailure_NacksAndContinues(t *testing.T) {
+func TestDrain_PublishFailure_NacksAndStops(t *testing.T) {
 	startTime := time.Now()
 	acker := &mockAcknowledger{}
 
@@ -195,26 +209,68 @@ func TestDrain_PublishFailure_NacksAndContinues(t *testing.T) {
 			makeDelivery(2, acker, startTime.Add(-5*time.Minute), []byte(`{"id":2}`)),
 		},
 	}
-	publisher := &mockPublisher{err: fmt.Errorf("broker unavailable")}
+	publishErr := errors.New("returned as unroutable")
+	publisher := &mockPublisher{err: publishErr}
 
 	result, err := runDrain(getter, publisher, startTime)
 
+	if !errors.Is(err, publishErr) {
+		t.Fatalf("expected publish error, got %v", err)
+	}
+	if result.Processed != 1 || result.Failed != 1 || result.Succeeded != 0 {
+		t.Errorf("expected 1 processed, 1 failed, 0 succeeded, got %+v", result)
+	}
+	if len(acker.nacked) != 1 || !acker.nacked[0].requeue {
+		t.Errorf("expected 1 nack with requeue=true, got %+v", acker.nacked)
+	}
+	if len(acker.acked) != 0 {
+		t.Errorf("expected no acks, got %v", acker.acked)
+	}
+	if getter.idx != 1 {
+		t.Errorf("expected drain to stop after the failed message, fetched %d", getter.idx)
+	}
+}
+
+func TestDrain_PublishFailureAfterCancel_StopsGracefully(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	startTime := time.Now()
+	acker := &mockAcknowledger{}
+
+	getter := &mockGetter{
+		messages: []amqp.Delivery{
+			makeDelivery(1, acker, startTime.Add(-10*time.Minute), []byte(`{"id":1}`)),
+		},
+	}
+	publisher := &cancellingPublisher{cancel: cancel}
+
+	result, err := drain(ctx, getter, publisher, "products", "dlq-products", startTime)
+
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatalf("expected nil error when context is cancelled during publish, got %v", err)
 	}
-	if result.Failed != 2 {
-		t.Errorf("expected 2 failed, got %d", result.Failed)
+	if result.Failed != 1 {
+		t.Errorf("expected 1 failed, got %d", result.Failed)
 	}
-	if result.Succeeded != 0 {
-		t.Errorf("expected 0 succeeded, got %d", result.Succeeded)
+	if len(acker.nacked) != 1 || !acker.nacked[0].requeue {
+		t.Errorf("expected 1 nack with requeue=true, got %+v", acker.nacked)
 	}
-	if len(acker.nacked) != 2 {
-		t.Errorf("expected 2 nacks, got %d", len(acker.nacked))
+}
+
+func TestDrain_PublishesToOriginQueue(t *testing.T) {
+	startTime := time.Now()
+	acker := &mockAcknowledger{}
+
+	getter := &mockGetter{
+		messages: []amqp.Delivery{
+			makeDelivery(1, acker, startTime.Add(-10*time.Minute), []byte(`{"id":1}`)),
+		},
 	}
-	for _, n := range acker.nacked {
-		if !n.requeue {
-			t.Error("expected nack with requeue=true")
-		}
+	publisher := &mockPublisher{}
+
+	_, _ = runDrain(getter, publisher, startTime)
+
+	if len(publisher.queues) != 1 || publisher.queues[0] != "products" {
+		t.Errorf("expected publish to products, got %v", publisher.queues)
 	}
 }
 
