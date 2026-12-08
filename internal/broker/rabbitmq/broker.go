@@ -125,16 +125,16 @@ func (b *Broker) channel() (*amqp.Channel, error) {
 
 // Drain implements broker.Broker.
 func (b *Broker) Drain(ctx context.Context, queue broker.QueueInfo, runStart time.Time) (broker.DrainResult, error) {
+	dlqName, err := b.dlqName(queue)
+	if err != nil {
+		return broker.DrainResult{}, err
+	}
+
 	ch, err := b.channel()
 	if err != nil {
 		return broker.DrainResult{}, fmt.Errorf("open channel for %s: %w", queue.QueueName, err)
 	}
 	defer func() { _ = ch.Close() }()
-
-	dlqName := queue.DLQOverride
-	if dlqName == "" {
-		dlqName = b.dlqPrefix + queue.QueueName
-	}
 
 	publisher, err := newConfirmingPublisher(ch)
 	if err != nil {
@@ -142,7 +142,21 @@ func (b *Broker) Drain(ctx context.Context, queue broker.QueueInfo, runStart tim
 	}
 
 	ctx = logr.NewContext(ctx, b.logger)
-	return drain(ctx, ch, publisher, queue.QueueName, dlqName, runStart)
+	return drain(ctx, ch, publisher, queue.QueueName, dlqName, queue.Retry, runStart)
+}
+
+// dlqName returns the DLQ for queue: the override when set, and
+// <dlqPrefix><queueName> otherwise. Parking into the DLQ would loop
+// messages, so it is rejected as an invalid policy.
+func (b *Broker) dlqName(queue broker.QueueInfo) (string, error) {
+	dlqName := queue.DLQOverride
+	if dlqName == "" {
+		dlqName = b.dlqPrefix + queue.QueueName
+	}
+	if queue.Retry.OnExhausted == broker.ExhaustedPark && queue.Retry.ParkingQueue == dlqName {
+		return "", fmt.Errorf("%w: parking queue %s is the DLQ", broker.ErrInvalidPolicy, dlqName)
+	}
+	return dlqName, nil
 }
 
 // Close releases the AMQP connection.
@@ -165,11 +179,23 @@ func drain(
 	getter messageGetter,
 	publisher messagePublisher,
 	queueName, dlqName string,
+	retry broker.RetryPolicy,
 	runStart time.Time,
 ) (broker.DrainResult, error) {
 	var result broker.DrainResult
 	log := logr.FromContextOrDiscard(ctx).WithValues("queue", queueName, "dlq", dlqName)
 	ctx = logr.NewContext(ctx, log)
+
+	// Exhausted messages left in the DLQ stay unacked until the run ends, so
+	// Get moves past them instead of returning them again.
+	var held []amqp.Delivery
+	defer func() {
+		for _, msg := range held {
+			if err := msg.Nack(false, true); err != nil {
+				log.Error(err, "Failed to return exhausted message to DLQ")
+			}
+		}
+	}()
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -185,19 +211,46 @@ func drain(
 			break
 		}
 
-		result.Processed++
-
 		// A message without an x-death header was placed on the DLQ manually
 		// and is republished without a boundary check.
 		if deathTime, err := parseDeathTime(msg); err == nil &&
 			!deathTime.Truncate(time.Second).Before(runStart.Truncate(time.Second)) {
+			result.Processed++
 			log.Info("Reached message from current window, stopping",
 				"deathTime", deathTime, "runStart", runStart)
 			_ = msg.Nack(false, true)
 			break
 		}
 
-		if err := publishAndAck(ctx, publisher, queueName, msg, &result); err != nil {
+		if retry.Exhausted(msg.Body) {
+			result.Exhausted++
+			switch retry.OnExhausted {
+			case broker.ExhaustedPark:
+				result.Processed++
+				err = publishAndAck(ctx, publisher, retry.ParkingQueue, msg, msg.Body)
+				if err == nil {
+					result.Parked++
+				}
+			case broker.ExhaustedDiscard:
+				result.Processed++
+				if err := msg.Ack(false); err != nil {
+					log.Error(err, "Failed to ack discarded message")
+				}
+				result.Discarded++
+				log.Info("Discarded exhausted message", "messageId", msg.MessageId)
+			default:
+				held = append(held, msg)
+			}
+		} else {
+			result.Processed++
+			err = publishAndAck(ctx, publisher, queueName, msg, cloudevent.MarkResend(msg.Body, retry.MaxRetries))
+			if err == nil {
+				result.Succeeded++
+			}
+		}
+
+		if err != nil {
+			result.Failed++
 			if ctx.Err() != nil {
 				log.Info("Context cancelled, stopping drain")
 				return result, nil
@@ -209,18 +262,17 @@ func drain(
 	return result, nil
 }
 
-// publishAndAck publishes msg to the origin queue and acks it from the DLQ.
-// When the body is a structured CloudEvent, the retrycount extension is set
-// so the consumer sees the message as a retry. On publish failure the message
-// is nacked and requeued, and the error is returned.
+// publishAndAck publishes msg with the given body to queue and acks it from
+// the DLQ. On publish failure the message is nacked and requeued, and the
+// error is returned.
 func publishAndAck(
 	ctx context.Context,
 	publisher messagePublisher,
-	queueName string,
+	queue string,
 	msg amqp.Delivery,
-	result *broker.DrainResult,
+	body []byte,
 ) error {
-	err := publisher.Publish(ctx, queueName, amqp.Publishing{
+	err := publisher.Publish(ctx, queue, amqp.Publishing{
 		// Headers intentionally omitted to strip x-death history.
 		ContentType:     msg.ContentType,
 		ContentEncoding: msg.ContentEncoding,
@@ -234,18 +286,16 @@ func publishAndAck(
 		Type:            msg.Type,
 		UserId:          msg.UserId,
 		AppId:           msg.AppId,
-		Body:            cloudevent.IncrementRetryCount(msg.Body),
+		Body:            body,
 	})
 	if err != nil {
 		_ = msg.Nack(false, true)
-		result.Failed++
 		return err
 	}
 
 	if err := msg.Ack(false); err != nil {
 		logr.FromContextOrDiscard(ctx).Error(err, "Failed to ack message")
 	}
-	result.Succeeded++
 	return nil
 }
 

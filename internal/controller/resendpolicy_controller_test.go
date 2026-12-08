@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -20,9 +21,13 @@ import (
 type fakeBroker struct {
 	result broker.DrainResult
 	err    error
+	calls  int
+	queue  broker.QueueInfo
 }
 
-func (f *fakeBroker) Drain(_ context.Context, _ broker.QueueInfo, _ time.Time) (broker.DrainResult, error) {
+func (f *fakeBroker) Drain(_ context.Context, queue broker.QueueInfo, _ time.Time) (broker.DrainResult, error) {
+	f.calls++
+	f.queue = queue
 	return f.result, f.err
 }
 
@@ -121,4 +126,147 @@ var _ = Describe("ResendPolicy Controller", func() {
 			Expect(updated.Status.Conditions[0].Reason).To(Equal("DrainFailed"))
 		})
 	})
+
+	Context("When the ResendPolicy has a retry spec", func() {
+		const resourceName = "retry-resource"
+
+		ctx := context.Background()
+		typeNamespacedName := types.NamespacedName{Name: resourceName, Namespace: "default"}
+
+		newPolicy := func(retry *messagingv1.RetrySpec) *messagingv1.ResendPolicy {
+			return &messagingv1.ResendPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: resourceName, Namespace: "default"},
+				Spec: messagingv1.ResendPolicySpec{
+					QueueName: "orders",
+					DLQName:   "orders.dead",
+					Retry:     retry,
+				},
+			}
+		}
+
+		reconcileWith := func(b *fakeBroker) (reconcile.Result, messagingv1.ResendPolicy) {
+			r := &ResendPolicyReconciler{
+				Client:        k8sClient,
+				Scheme:        k8sClient.Scheme(),
+				Broker:        b,
+				DrainInterval: 5 * time.Minute,
+			}
+			result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			Expect(err).NotTo(HaveOccurred())
+			var updated messagingv1.ResendPolicy
+			Expect(k8sClient.Get(ctx, typeNamespacedName, &updated)).To(Succeed())
+			return result, updated
+		}
+
+		AfterEach(func() {
+			policy := &messagingv1.ResendPolicy{}
+			if err := k8sClient.Get(ctx, typeNamespacedName, policy); err == nil {
+				Expect(k8sClient.Delete(ctx, policy)).To(Succeed())
+			}
+		})
+
+		It("should default onExhausted to Leave", func() {
+			Expect(k8sClient.Create(ctx, newPolicy(&messagingv1.RetrySpec{MaxRetries: 3}))).To(Succeed())
+
+			var created messagingv1.ResendPolicy
+			Expect(k8sClient.Get(ctx, typeNamespacedName, &created)).To(Succeed())
+			Expect(created.Spec.Retry.OnExhausted).To(Equal(messagingv1.ExhaustedActionLeave))
+		})
+
+		It("should pass the retry policy to the broker and report exhausted messages", func() {
+			Expect(k8sClient.Create(ctx, newPolicy(&messagingv1.RetrySpec{
+				MaxRetries:       3,
+				OnExhausted:      messagingv1.ExhaustedActionPark,
+				ParkingQueueName: "orders.parked",
+			}))).To(Succeed())
+
+			b := &fakeBroker{result: broker.DrainResult{Processed: 2, Succeeded: 1, Exhausted: 1, Parked: 1}}
+			_, updated := reconcileWith(b)
+
+			Expect(b.queue.Retry).To(Equal(broker.RetryPolicy{
+				MaxRetries:   3,
+				OnExhausted:  broker.ExhaustedPark,
+				ParkingQueue: "orders.parked",
+			}))
+			Expect(updated.Status.LastRunStats.Exhausted).To(Equal(int64(1)))
+			Expect(updated.Status.Conditions[0].Message).To(ContainSubstring("1 exhausted"))
+		})
+
+		It("should resend without limit when retry is omitted", func() {
+			Expect(k8sClient.Create(ctx, newPolicy(nil))).To(Succeed())
+
+			b := &fakeBroker{}
+			reconcileWith(b)
+
+			Expect(b.queue.Retry).To(Equal(broker.RetryPolicy{OnExhausted: broker.ExhaustedLeave}))
+		})
+
+		It("should report InvalidSpec without requeueing when the broker rejects the policy", func() {
+			Expect(k8sClient.Create(ctx, newPolicy(&messagingv1.RetrySpec{
+				MaxRetries:       3,
+				OnExhausted:      messagingv1.ExhaustedActionPark,
+				ParkingQueueName: "dlq-orders",
+			}))).To(Succeed())
+
+			b := &fakeBroker{err: fmt.Errorf("%w: parking queue dlq-orders is the DLQ", broker.ErrInvalidPolicy)}
+			result, updated := reconcileWith(b)
+
+			Expect(result.RequeueAfter).To(BeZero())
+			Expect(updated.Status.Conditions[0].Status).To(Equal(metav1.ConditionFalse))
+			Expect(updated.Status.Conditions[0].Reason).To(Equal("InvalidSpec"))
+		})
+
+		DescribeTable("should reject invalid retry specs in the API",
+			func(retry messagingv1.RetrySpec, message string) {
+				err := k8sClient.Create(ctx, newPolicy(&retry))
+				Expect(errors.IsInvalid(err)).To(BeTrue(), "expected Invalid, got %v", err)
+				Expect(err.Error()).To(ContainSubstring(message))
+			},
+			Entry("Park without parkingQueueName",
+				messagingv1.RetrySpec{MaxRetries: 3, OnExhausted: messagingv1.ExhaustedActionPark},
+				"parkingQueueName is required when onExhausted is Park"),
+			Entry("parkingQueueName without Park",
+				messagingv1.RetrySpec{MaxRetries: 3, OnExhausted: messagingv1.ExhaustedActionDiscard, ParkingQueueName: "orders.parked"},
+				"parkingQueueName is required when onExhausted is Park"),
+			Entry("parkingQueueName equal to queueName",
+				messagingv1.RetrySpec{MaxRetries: 3, OnExhausted: messagingv1.ExhaustedActionPark, ParkingQueueName: "orders"},
+				"retry.parkingQueueName must differ from queueName"),
+			Entry("parkingQueueName equal to dlqName",
+				messagingv1.RetrySpec{MaxRetries: 3, OnExhausted: messagingv1.ExhaustedActionPark, ParkingQueueName: "orders.dead"},
+				"retry.parkingQueueName must differ from dlqName"),
+			Entry("negative maxRetries",
+				messagingv1.RetrySpec{MaxRetries: -1},
+				"spec.retry.maxRetries"),
+			Entry("unknown onExhausted",
+				messagingv1.RetrySpec{MaxRetries: 3, OnExhausted: "Retry"},
+				"spec.retry.onExhausted"),
+		)
+	})
+
+	DescribeTable("validateSpec",
+		func(spec messagingv1.ResendPolicySpec, wantErr string) {
+			err := validateSpec(spec)
+			if wantErr == "" {
+				Expect(err).NotTo(HaveOccurred())
+				return
+			}
+			Expect(err).To(MatchError(ContainSubstring(wantErr)))
+		},
+		Entry("no retry", messagingv1.ResendPolicySpec{QueueName: "orders"}, ""),
+		Entry("maxRetries 0 with Park", messagingv1.ResendPolicySpec{QueueName: "orders", Retry: &messagingv1.RetrySpec{
+			OnExhausted: messagingv1.ExhaustedActionPark, ParkingQueueName: "orders.parked"}}, ""),
+		Entry("onExhausted omitted", messagingv1.ResendPolicySpec{QueueName: "orders", Retry: &messagingv1.RetrySpec{MaxRetries: 3}}, ""),
+		Entry("negative maxRetries", messagingv1.ResendPolicySpec{QueueName: "orders", Retry: &messagingv1.RetrySpec{MaxRetries: -1}},
+			"must not be negative"),
+		Entry("Park without parkingQueueName", messagingv1.ResendPolicySpec{QueueName: "orders", Retry: &messagingv1.RetrySpec{
+			OnExhausted: messagingv1.ExhaustedActionPark}}, "required when onExhausted is Park"),
+		Entry("parkingQueueName with Leave", messagingv1.ResendPolicySpec{QueueName: "orders", Retry: &messagingv1.RetrySpec{
+			OnExhausted: messagingv1.ExhaustedActionLeave, ParkingQueueName: "orders.parked"}}, "only allowed when onExhausted is Park"),
+		Entry("parking into queueName", messagingv1.ResendPolicySpec{QueueName: "orders", Retry: &messagingv1.RetrySpec{
+			OnExhausted: messagingv1.ExhaustedActionPark, ParkingQueueName: "orders"}}, "must differ from queueName"),
+		Entry("parking into dlqName", messagingv1.ResendPolicySpec{QueueName: "orders", DLQName: "orders.dead", Retry: &messagingv1.RetrySpec{
+			OnExhausted: messagingv1.ExhaustedActionPark, ParkingQueueName: "orders.dead"}}, "must differ from dlqName"),
+		Entry("unknown onExhausted", messagingv1.ResendPolicySpec{QueueName: "orders", Retry: &messagingv1.RetrySpec{
+			OnExhausted: "Retry"}}, "must be Leave, Park or Discard"),
+	)
 })

@@ -17,6 +17,7 @@ import (
 // --- mocks ---
 
 type mockAcknowledger struct {
+	ops    []string
 	acked  []uint64
 	nacked []struct {
 		tag     uint64
@@ -25,11 +26,13 @@ type mockAcknowledger struct {
 }
 
 func (m *mockAcknowledger) Ack(tag uint64, _ bool) error {
+	m.ops = append(m.ops, fmt.Sprintf("ack:%d", tag))
 	m.acked = append(m.acked, tag)
 	return nil
 }
 
 func (m *mockAcknowledger) Nack(tag uint64, _ bool, requeue bool) error {
+	m.ops = append(m.ops, fmt.Sprintf("nack:%d", tag))
 	m.nacked = append(m.nacked, struct {
 		tag     uint64
 		requeue bool
@@ -111,7 +114,25 @@ func makeDeliveryNoXDeath(tag uint64, acker amqp.Acknowledger) amqp.Delivery {
 }
 
 func runDrain(getter messageGetter, publisher messagePublisher, startTime time.Time) (broker.DrainResult, error) {
-	return drain(context.Background(), getter, publisher, "products", "dlq-products", startTime)
+	return runDrainWithRetry(getter, publisher, broker.RetryPolicy{}, startTime)
+}
+
+func runDrainWithRetry(getter messageGetter, publisher messagePublisher, retry broker.RetryPolicy, startTime time.Time) (broker.DrainResult, error) {
+	return drain(context.Background(), getter, publisher, "products", "dlq-products", retry, startTime)
+}
+
+// cloudEvent returns a structured CloudEvent body with the given retrycount.
+func cloudEvent(retryCount int) []byte {
+	return fmt.Appendf(nil, `{"specversion":"1.0","id":"evt-%d","retrycount":%d}`, retryCount, retryCount)
+}
+
+func decodeEvent(t *testing.T, body []byte) map[string]json.RawMessage {
+	t.Helper()
+	var event map[string]json.RawMessage
+	if err := json.Unmarshal(body, &event); err != nil {
+		t.Fatalf("expected JSON body, got %s: %v", body, err)
+	}
+	return event
 }
 
 // --- tests ---
@@ -243,7 +264,7 @@ func TestDrain_PublishFailureAfterCancel_StopsGracefully(t *testing.T) {
 	}
 	publisher := &cancellingPublisher{cancel: cancel}
 
-	result, err := drain(ctx, getter, publisher, "products", "dlq-products", startTime)
+	result, err := drain(ctx, getter, publisher, "products", "dlq-products", broker.RetryPolicy{}, startTime)
 
 	if err != nil {
 		t.Fatalf("expected nil error when context is cancelled during publish, got %v", err)
@@ -428,12 +449,215 @@ func TestDrain_ContextCancelled_StopsGracefully(t *testing.T) {
 	}
 	publisher := &mockPublisher{}
 
-	result, err := drain(ctx, getter, publisher, "products", "dlq-products", startTime)
+	result, err := drain(ctx, getter, publisher, "products", "dlq-products", broker.RetryPolicy{}, startTime)
 
 	if err != nil {
 		t.Fatalf("expected nil error on context cancel, got %v", err)
 	}
 	if result.Processed != 0 {
 		t.Errorf("expected 0 processed when context cancelled, got %d", result.Processed)
+	}
+}
+
+func TestDrain_LastResendSetsLastRetry(t *testing.T) {
+	startTime := time.Now()
+	acker := &mockAcknowledger{}
+	getter := &mockGetter{messages: []amqp.Delivery{
+		makeDelivery(1, acker, startTime.Add(-10*time.Minute), cloudEvent(2)),
+	}}
+	publisher := &mockPublisher{}
+
+	_, err := runDrainWithRetry(getter, publisher, broker.RetryPolicy{MaxRetries: 3}, startTime)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(publisher.published) != 1 {
+		t.Fatalf("expected 1 published message, got %d", len(publisher.published))
+	}
+	event := decodeEvent(t, publisher.published[0].Body)
+	if got := string(event[cloudevent.RetryCountExtension]); got != "3" {
+		t.Errorf("expected retrycount=3, got %q", got)
+	}
+	if got := string(event[cloudevent.LastRetryExtension]); got != "true" {
+		t.Errorf("expected lastretry=true, got %q", got)
+	}
+}
+
+func TestDrain_ExhaustedLeave_HoldsUntilEndOfRun(t *testing.T) {
+	startTime := time.Now()
+	acker := &mockAcknowledger{}
+	getter := &mockGetter{messages: []amqp.Delivery{
+		makeDelivery(1, acker, startTime.Add(-10*time.Minute), cloudEvent(3)),
+		makeDelivery(2, acker, startTime.Add(-5*time.Minute), cloudEvent(1)),
+	}}
+	publisher := &mockPublisher{}
+
+	result, err := runDrainWithRetry(getter, publisher,
+		broker.RetryPolicy{MaxRetries: 3, OnExhausted: broker.ExhaustedLeave}, startTime)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := broker.DrainResult{Processed: 1, Succeeded: 1, Exhausted: 1}
+	if result != want {
+		t.Errorf("expected %+v, got %+v", want, result)
+	}
+	if len(publisher.published) != 1 {
+		t.Fatalf("expected only the non-exhausted message published, got %d", len(publisher.published))
+	}
+	// The exhausted message is requeued only after the rest of the DLQ.
+	if got := fmt.Sprint(acker.ops); got != "[ack:2 nack:1]" {
+		t.Errorf("expected [ack:2 nack:1], got %s", got)
+	}
+	if !acker.nacked[0].requeue {
+		t.Error("expected exhausted message nacked with requeue=true")
+	}
+}
+
+func TestDrain_ExhaustedLeave_ReleasedOnError(t *testing.T) {
+	startTime := time.Now()
+	acker := &mockAcknowledger{}
+	getter := &mockGetter{messages: []amqp.Delivery{
+		makeDelivery(1, acker, startTime.Add(-10*time.Minute), cloudEvent(3)),
+		makeDelivery(2, acker, startTime.Add(-5*time.Minute), cloudEvent(1)),
+	}}
+	publisher := &mockPublisher{err: errors.New("returned as unroutable")}
+
+	_, err := runDrainWithRetry(getter, publisher, broker.RetryPolicy{MaxRetries: 3}, startTime)
+
+	if err == nil {
+		t.Fatal("expected publish error")
+	}
+	if got := fmt.Sprint(acker.ops); got != "[nack:2 nack:1]" {
+		t.Errorf("expected [nack:2 nack:1], got %s", got)
+	}
+}
+
+func TestDrain_ExhaustedPark_PublishesUnchangedToParkingQueue(t *testing.T) {
+	startTime := time.Now()
+	acker := &mockAcknowledger{}
+	body := cloudEvent(3)
+	getter := &mockGetter{messages: []amqp.Delivery{
+		makeDelivery(1, acker, startTime.Add(-10*time.Minute), body),
+	}}
+	publisher := &mockPublisher{}
+
+	result, err := runDrainWithRetry(getter, publisher,
+		broker.RetryPolicy{MaxRetries: 3, OnExhausted: broker.ExhaustedPark, ParkingQueue: "products-parked"}, startTime)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := broker.DrainResult{Processed: 1, Exhausted: 1, Parked: 1}
+	if result != want {
+		t.Errorf("expected %+v, got %+v", want, result)
+	}
+	if len(publisher.queues) != 1 || publisher.queues[0] != "products-parked" {
+		t.Errorf("expected publish to products-parked, got %v", publisher.queues)
+	}
+	if string(publisher.published[0].Body) != string(body) {
+		t.Errorf("expected body unchanged, got %s", publisher.published[0].Body)
+	}
+	if len(acker.acked) != 1 {
+		t.Errorf("expected parked message acked, got %v", acker.ops)
+	}
+}
+
+func TestDrain_ExhaustedPark_FailureStops(t *testing.T) {
+	startTime := time.Now()
+	acker := &mockAcknowledger{}
+	getter := &mockGetter{messages: []amqp.Delivery{
+		makeDelivery(1, acker, startTime.Add(-10*time.Minute), cloudEvent(3)),
+		makeDelivery(2, acker, startTime.Add(-5*time.Minute), cloudEvent(1)),
+	}}
+	parkErr := errors.New("returned as unroutable")
+	publisher := &mockPublisher{err: parkErr}
+
+	result, err := runDrainWithRetry(getter, publisher,
+		broker.RetryPolicy{MaxRetries: 3, OnExhausted: broker.ExhaustedPark, ParkingQueue: "products-parked"}, startTime)
+
+	if !errors.Is(err, parkErr) {
+		t.Fatalf("expected park error, got %v", err)
+	}
+	want := broker.DrainResult{Processed: 1, Failed: 1, Exhausted: 1}
+	if result != want {
+		t.Errorf("expected %+v, got %+v", want, result)
+	}
+	if got := fmt.Sprint(acker.ops); got != "[nack:1]" {
+		t.Errorf("expected [nack:1], got %s", got)
+	}
+}
+
+func TestDrain_ExhaustedDiscard_AcksWithoutPublishing(t *testing.T) {
+	startTime := time.Now()
+	acker := &mockAcknowledger{}
+	getter := &mockGetter{messages: []amqp.Delivery{
+		makeDelivery(1, acker, startTime.Add(-10*time.Minute), cloudEvent(4)),
+	}}
+	publisher := &mockPublisher{}
+
+	result, err := runDrainWithRetry(getter, publisher,
+		broker.RetryPolicy{MaxRetries: 3, OnExhausted: broker.ExhaustedDiscard}, startTime)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := broker.DrainResult{Processed: 1, Exhausted: 1, Discarded: 1}
+	if result != want {
+		t.Errorf("expected %+v, got %+v", want, result)
+	}
+	if len(publisher.published) != 0 {
+		t.Errorf("expected nothing published, got %d", len(publisher.published))
+	}
+	if got := fmt.Sprint(acker.ops); got != "[ack:1]" {
+		t.Errorf("expected [ack:1], got %s", got)
+	}
+}
+
+func TestDrain_NeverExhausted(t *testing.T) {
+	cases := map[string]struct {
+		body       []byte
+		maxRetries int32
+	}{
+		"non-CloudEvent body": {[]byte(`{"id":1}`), 1},
+		"no limit":            {cloudEvent(10), 0},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			startTime := time.Now()
+			acker := &mockAcknowledger{}
+			getter := &mockGetter{messages: []amqp.Delivery{
+				makeDelivery(1, acker, startTime.Add(-10*time.Minute), tc.body),
+			}}
+			publisher := &mockPublisher{}
+
+			result, err := runDrainWithRetry(getter, publisher,
+				broker.RetryPolicy{MaxRetries: tc.maxRetries, OnExhausted: broker.ExhaustedDiscard}, startTime)
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if result.Exhausted != 0 || result.Succeeded != 1 {
+				t.Errorf("expected message resent, got %+v", result)
+			}
+		})
+	}
+}
+
+func TestDLQName_RejectsParkingIntoDLQ(t *testing.T) {
+	b := &Broker{dlqPrefix: "dlq-"}
+	park := func(parkingQueue string) broker.RetryPolicy {
+		return broker.RetryPolicy{MaxRetries: 3, OnExhausted: broker.ExhaustedPark, ParkingQueue: parkingQueue}
+	}
+
+	if _, err := b.dlqName(broker.QueueInfo{QueueName: "orders", Retry: park("dlq-orders")}); !errors.Is(err, broker.ErrInvalidPolicy) {
+		t.Errorf("expected ErrInvalidPolicy for derived DLQ, got %v", err)
+	}
+	if _, err := b.dlqName(broker.QueueInfo{QueueName: "orders", DLQOverride: "orders.dead", Retry: park("orders.dead")}); !errors.Is(err, broker.ErrInvalidPolicy) {
+		t.Errorf("expected ErrInvalidPolicy for DLQ override, got %v", err)
+	}
+	if name, err := b.dlqName(broker.QueueInfo{QueueName: "orders", Retry: park("orders-parked")}); err != nil || name != "dlq-orders" {
+		t.Errorf("expected dlq-orders, got %q, %v", name, err)
 	}
 }

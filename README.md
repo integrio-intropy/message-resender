@@ -17,12 +17,14 @@ A message is removed from the DLQ only after the broker has accepted the republi
 | **RabbitMQ** | `--broker-type=rabbitmq` | Configurable prefix (default `dlq-`) or per-queue override via `spec.dlqName` |
 | **Azure Service Bus** | `--broker-type=azureservicebus` | Built-in `$deadletterqueue` sub-queue. Supports both queues and topic subscriptions (`topic/subscription` in `spec.queueName`) |
 
-### CloudEvents and `retrycount`
+### CloudEvents and retry extensions
 
-Messages are expected to be [CloudEvents](https://cloudevents.io/) in structured JSON mode (the event, including its attributes, in the message body). On every resend, message-resender sets the `retrycount` extension in the body to one more than its current value, starting at `1`, so consumers can detect a retry. This works the same for every broker.
+Messages are expected to be [CloudEvents](https://cloudevents.io/) in structured JSON mode (the event, including its attributes, in the message body). On every resend, message-resender sets two extensions in the body. This works the same for every broker.
 
-- `retrycount` is owned by message-resender: it is a JSON integer, and nothing else should write it.
-- Bodies that are not structured CloudEvents are resent unchanged.
+- `retrycount` is set to one more than its current value, starting at `1`, so consumers can detect a retry. It is a JSON integer.
+- `lastretry` is set to `true` on the final resend allowed by `spec.retry.maxRetries`, and removed on every other resend. It means message-resender will not resend the event again if it is dead-lettered once more. The broker may still redeliver it to the consumer before that, as it would any message.
+
+Both extensions are owned by message-resender, and nothing else should write them. Bodies that are not structured CloudEvents are resent unchanged and never reach a retry limit.
 
 ## Getting Started
 
@@ -68,6 +70,16 @@ kubectl create secret generic asb-credentials \
 **Azure Service Bus (managed identity):**
 No secret needed — pass `--asb-namespace=mynamespace.servicebus.windows.net` and configure workload identity on the pod.
 
+### Upgrading
+
+Apply the CRD before upgrading the operator. Helm installs the CRD from the chart's `crds/` directory but never upgrades it:
+
+```sh
+kubectl apply -f charts/message-resender/crds/
+```
+
+With an outdated CRD, the API server silently drops fields it does not know, such as `spec.retry`, and the operator never sees them.
+
 ## Configuration
 
 ### Operator flags
@@ -88,9 +100,11 @@ All metrics carry `queue` and `host` labels.
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `resend_messages_processed_total` | Counter | Messages dequeued from a DLQ |
+| `resend_messages_processed_total` | Counter | Messages dequeued from a DLQ and resent, parked or discarded |
 | `resend_messages_succeeded_total` | Counter | Messages successfully republished |
-| `resend_messages_failed_total` | Counter | Messages that failed to republish |
+| `resend_messages_failed_total` | Counter | Messages that failed to republish or park |
+| `resend_messages_exhausted_total` | Counter | Messages that reached `maxRetries` and were parked or discarded. Extra label `action`: `park` or `discard` |
+| `resend_exhausted_messages` | Gauge | Messages that reached `maxRetries` and were left in the DLQ in the last drain run |
 | `resend_last_run_timestamp_seconds` | Gauge | Unix timestamp of last drain run |
 | `resend_run_duration_seconds` | Histogram | Duration of each drain run |
 
@@ -111,7 +125,33 @@ spec:
   # Override the DLQ name derivation (optional, RabbitMQ only).
   # When omitted, the DLQ name is derived as <dlqPrefix><queueName>.
   dlqName: ""
+
+  # Limit how many times a message is resent (optional).
+  # When omitted, messages are resent without limit.
+  retry:
+    # Number of resends; 0 or omitted means no limit.
+    maxRetries: 5
+    # What happens to a message that has reached maxRetries:
+    # Leave (default), Park or Discard.
+    onExhausted: Park
+    # Queue exhausted messages are moved to. Required with Park and
+    # not allowed otherwise. It must already exist.
+    parkingQueueName: orders.parked
 ```
+
+### Retry limit
+
+A message is **exhausted** when the `retrycount` in its CloudEvent body has reached `maxRetries`. With `maxRetries: 3`, a message is resent with `retrycount` 1, 2 and 3 (the last one with `lastretry: true`). If it is dead-lettered again after that, it is exhausted and handled according to `onExhausted`:
+
+| `onExhausted` | Effect |
+|---------------|--------|
+| `Leave` | The message stays in the DLQ. Every drain run skips it again; it shows up in `status.lastRunStats.exhausted` and the `resend_exhausted_messages` metric |
+| `Park` | The message is moved unchanged to `parkingQueueName`. If that queue does not exist, the message stays in the DLQ and the policy reports `Ready=False` with reason `DrainFailed` |
+| `Discard` | The message is removed from the DLQ. Its message ID is logged |
+
+- Lowering `maxRetries` exhausts messages that are already past the new limit on the next drain run, without a resend carrying `lastretry`.
+- Raising `maxRetries` makes exhausted messages left in the DLQ eligible for resending again.
+- `parkingQueueName` must differ from the origin queue and the DLQ. Otherwise the policy reports `Ready=False` with reason `InvalidSpec`. For an Azure Service Bus topic subscription, it must also differ from the topic.
 
 ### Status
 
@@ -121,13 +161,14 @@ status:
     - type: Ready
       status: "True"
       reason: DrainSucceeded
-      message: "Processed 5 messages (5 succeeded, 0 failed)"
+      message: "Processed 5 messages (4 succeeded, 0 failed, 1 exhausted)"
   observedGeneration: 1
   lastRunTime: "2026-03-06T12:00:00Z"
   lastRunStats:
     processed: 5
-    succeeded: 5
+    succeeded: 4
     failed: 0
+    exhausted: 1
 ```
 
 ### Examples
@@ -151,6 +192,33 @@ metadata:
 spec:
   queueName: payments
   dlqName: payments.dead-letter
+```
+
+**RabbitMQ — at most 5 resends, then park:**
+```yaml
+apiVersion: messaging.intropy.io/v1
+kind: ResendPolicy
+metadata:
+  name: invoices
+spec:
+  queueName: invoices
+  retry:
+    maxRetries: 5
+    onExhausted: Park
+    parkingQueueName: invoices.parked
+```
+
+**Azure Service Bus — at most 3 resends, then discard:**
+```yaml
+apiVersion: messaging.intropy.io/v1
+kind: ResendPolicy
+metadata:
+  name: notifications
+spec:
+  queueName: notifications
+  retry:
+    maxRetries: 3
+    onExhausted: Discard
 ```
 
 **Azure Service Bus — queue:**
