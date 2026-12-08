@@ -169,6 +169,7 @@ func drain(
 ) (broker.DrainResult, error) {
 	var result broker.DrainResult
 	log := logr.FromContextOrDiscard(ctx).WithValues("queue", queueName, "dlq", dlqName)
+	ctx = logr.NewContext(ctx, log)
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -196,7 +197,7 @@ func drain(
 			break
 		}
 
-		if err := publishAndAck(ctx, publisher, queueName, msg, &result, log); err != nil {
+		if err := publishAndAck(ctx, publisher, queueName, msg, &result); err != nil {
 			if ctx.Err() != nil {
 				log.Info("Context cancelled, stopping drain")
 				return result, nil
@@ -218,7 +219,6 @@ func publishAndAck(
 	queueName string,
 	msg amqp.Delivery,
 	result *broker.DrainResult,
-	log logr.Logger,
 ) error {
 	err := publisher.Publish(ctx, queueName, amqp.Publishing{
 		// Headers intentionally omitted to strip x-death history.
@@ -243,7 +243,7 @@ func publishAndAck(
 	}
 
 	if err := msg.Ack(false); err != nil {
-		log.Error(err, "Failed to ack message")
+		logr.FromContextOrDiscard(ctx).Error(err, "Failed to ack message")
 	}
 	result.Succeeded++
 	return nil
