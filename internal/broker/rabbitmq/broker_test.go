@@ -2,6 +2,7 @@ package rabbitmq
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -9,6 +10,7 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 
 	"github.com/integrio-intropy/message-resender/internal/broker"
+	"github.com/integrio-intropy/message-resender/internal/cloudevent"
 )
 
 // --- mocks ---
@@ -308,6 +310,52 @@ func TestDrain_PreservesMessageProperties(t *testing.T) {
 	}
 	if pub.MessageId != "msg-456" {
 		t.Errorf("expected MessageId preserved, got %s", pub.MessageId)
+	}
+}
+
+func TestDrain_SetsCloudEventRetryCount(t *testing.T) {
+	startTime := time.Now()
+	acker := &mockAcknowledger{}
+
+	getter := &mockGetter{
+		messages: []amqp.Delivery{
+			makeDelivery(1, acker, startTime.Add(-10*time.Minute), []byte(`{"specversion":"1.0","id":"evt-1","retrycount":1}`)),
+		},
+	}
+	publisher := &mockPublisher{}
+
+	_, _ = runDrain(getter, publisher, startTime)
+
+	if len(publisher.published) != 1 {
+		t.Fatalf("expected 1 published message")
+	}
+	var event map[string]json.RawMessage
+	if err := json.Unmarshal(publisher.published[0].Body, &event); err != nil {
+		t.Fatalf("expected JSON body, got %s: %v", publisher.published[0].Body, err)
+	}
+	if got := string(event[cloudevent.RetryCountExtension]); got != "2" {
+		t.Errorf("expected retrycount=2, got %q", got)
+	}
+}
+
+func TestDrain_NonCloudEventBodyUnchanged(t *testing.T) {
+	startTime := time.Now()
+	acker := &mockAcknowledger{}
+
+	getter := &mockGetter{
+		messages: []amqp.Delivery{
+			makeDelivery(1, acker, startTime.Add(-10*time.Minute), []byte(`{"id":1,  "name":"x"}`)),
+		},
+	}
+	publisher := &mockPublisher{}
+
+	_, _ = runDrain(getter, publisher, startTime)
+
+	if len(publisher.published) != 1 {
+		t.Fatalf("expected 1 published message")
+	}
+	if got := string(publisher.published[0].Body); got != `{"id":1,  "name":"x"}` {
+		t.Errorf("expected non-CloudEvent body unchanged, got %s", got)
 	}
 }
 

@@ -15,6 +15,13 @@ message-resender automates this: for each `ResendPolicy` custom resource, the op
 | **RabbitMQ** | `--broker-type=rabbitmq` | Configurable prefix (default `dlq-`) or per-queue override via `spec.dlqName` |
 | **Azure Service Bus** | `--broker-type=azureservicebus` | Built-in `$deadletterqueue` sub-queue. Supports both queues and topic subscriptions (`topic/subscription` in `spec.queueName`) |
 
+### CloudEvents and `retrycount`
+
+Messages are expected to be [CloudEvents](https://cloudevents.io/) in structured JSON mode (the event, including its attributes, in the message body). On every resend, message-resender sets the `retrycount` extension in the body to one more than its current value, starting at `1`, so consumers can detect a retry. This works the same for every broker.
+
+- `retrycount` is owned by message-resender: it is a JSON integer, and nothing else should write it.
+- Bodies that are not structured CloudEvents are resent unchanged.
+
 ## Getting Started
 
 ### Prerequisites
