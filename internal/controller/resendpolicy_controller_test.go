@@ -17,6 +17,13 @@ import (
 	"github.com/integrio-intropy/message-resender/internal/broker"
 )
 
+const (
+	testNamespace    = "default"
+	testQueue        = "orders"
+	testDLQ          = "orders.dead"
+	testParkingQueue = "orders.parked"
+)
+
 // fakeBroker implements broker.Broker for testing.
 type fakeBroker struct {
 	result broker.DrainResult
@@ -41,7 +48,7 @@ var _ = Describe("ResendPolicy Controller", func() {
 
 		typeNamespacedName := types.NamespacedName{
 			Name:      resourceName,
-			Namespace: "default",
+			Namespace: testNamespace,
 		}
 		resendpolicy := &messagingv1.ResendPolicy{}
 
@@ -50,10 +57,8 @@ var _ = Describe("ResendPolicy Controller", func() {
 			err := k8sClient.Get(ctx, typeNamespacedName, resendpolicy)
 			if err != nil && errors.IsNotFound(err) {
 				resource := &messagingv1.ResendPolicy{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      resourceName,
-						Namespace: "default",
-					},
+					Name:      resourceName,
+					Namespace: testNamespace,
 					Spec: messagingv1.ResendPolicySpec{
 						QueueName: "test-queue",
 					},
@@ -131,14 +136,14 @@ var _ = Describe("ResendPolicy Controller", func() {
 		const resourceName = "retry-resource"
 
 		ctx := context.Background()
-		typeNamespacedName := types.NamespacedName{Name: resourceName, Namespace: "default"}
+		typeNamespacedName := types.NamespacedName{Name: resourceName, Namespace: testNamespace}
 
 		newPolicy := func(retry *messagingv1.RetrySpec) *messagingv1.ResendPolicy {
 			return &messagingv1.ResendPolicy{
-				ObjectMeta: metav1.ObjectMeta{Name: resourceName, Namespace: "default"},
+				Name: resourceName, Namespace: testNamespace,
 				Spec: messagingv1.ResendPolicySpec{
-					QueueName: "orders",
-					DLQName:   "orders.dead",
+					QueueName: testQueue,
+					DLQName:   testDLQ,
 					Retry:     retry,
 				},
 			}
@@ -177,7 +182,7 @@ var _ = Describe("ResendPolicy Controller", func() {
 			Expect(k8sClient.Create(ctx, newPolicy(&messagingv1.RetrySpec{
 				MaxRetries:       3,
 				OnExhausted:      messagingv1.ExhaustedActionPark,
-				ParkingQueueName: "orders.parked",
+				ParkingQueueName: testParkingQueue,
 			}))).To(Succeed())
 
 			b := &fakeBroker{result: broker.DrainResult{Processed: 2, Succeeded: 1, Exhausted: 1, Parked: 1}}
@@ -186,7 +191,7 @@ var _ = Describe("ResendPolicy Controller", func() {
 			Expect(b.queue.Retry).To(Equal(broker.RetryPolicy{
 				MaxRetries:   3,
 				OnExhausted:  broker.ExhaustedPark,
-				ParkingQueue: "orders.parked",
+				ParkingQueue: testParkingQueue,
 			}))
 			Expect(updated.Status.LastRunStats.Exhausted).To(Equal(int64(1)))
 			Expect(updated.Status.Conditions[0].Message).To(ContainSubstring("1 exhausted"))
@@ -226,13 +231,13 @@ var _ = Describe("ResendPolicy Controller", func() {
 				messagingv1.RetrySpec{MaxRetries: 3, OnExhausted: messagingv1.ExhaustedActionPark},
 				"parkingQueueName is required when onExhausted is Park"),
 			Entry("parkingQueueName without Park",
-				messagingv1.RetrySpec{MaxRetries: 3, OnExhausted: messagingv1.ExhaustedActionDiscard, ParkingQueueName: "orders.parked"},
+				messagingv1.RetrySpec{MaxRetries: 3, OnExhausted: messagingv1.ExhaustedActionDiscard, ParkingQueueName: testParkingQueue},
 				"parkingQueueName is required when onExhausted is Park"),
 			Entry("parkingQueueName equal to queueName",
-				messagingv1.RetrySpec{MaxRetries: 3, OnExhausted: messagingv1.ExhaustedActionPark, ParkingQueueName: "orders"},
+				messagingv1.RetrySpec{MaxRetries: 3, OnExhausted: messagingv1.ExhaustedActionPark, ParkingQueueName: testQueue},
 				"retry.parkingQueueName must differ from queueName"),
 			Entry("parkingQueueName equal to dlqName",
-				messagingv1.RetrySpec{MaxRetries: 3, OnExhausted: messagingv1.ExhaustedActionPark, ParkingQueueName: "orders.dead"},
+				messagingv1.RetrySpec{MaxRetries: 3, OnExhausted: messagingv1.ExhaustedActionPark, ParkingQueueName: testDLQ},
 				"retry.parkingQueueName must differ from dlqName"),
 			Entry("negative maxRetries",
 				messagingv1.RetrySpec{MaxRetries: -1},
@@ -252,21 +257,21 @@ var _ = Describe("ResendPolicy Controller", func() {
 			}
 			Expect(err).To(MatchError(ContainSubstring(wantErr)))
 		},
-		Entry("no retry", messagingv1.ResendPolicySpec{QueueName: "orders"}, ""),
-		Entry("maxRetries 0 with Park", messagingv1.ResendPolicySpec{QueueName: "orders", Retry: &messagingv1.RetrySpec{
-			OnExhausted: messagingv1.ExhaustedActionPark, ParkingQueueName: "orders.parked"}}, ""),
-		Entry("onExhausted omitted", messagingv1.ResendPolicySpec{QueueName: "orders", Retry: &messagingv1.RetrySpec{MaxRetries: 3}}, ""),
-		Entry("negative maxRetries", messagingv1.ResendPolicySpec{QueueName: "orders", Retry: &messagingv1.RetrySpec{MaxRetries: -1}},
+		Entry("no retry", messagingv1.ResendPolicySpec{QueueName: testQueue}, ""),
+		Entry("maxRetries 0 with Park", messagingv1.ResendPolicySpec{QueueName: testQueue, Retry: &messagingv1.RetrySpec{
+			OnExhausted: messagingv1.ExhaustedActionPark, ParkingQueueName: testParkingQueue}}, ""),
+		Entry("onExhausted omitted", messagingv1.ResendPolicySpec{QueueName: testQueue, Retry: &messagingv1.RetrySpec{MaxRetries: 3}}, ""),
+		Entry("negative maxRetries", messagingv1.ResendPolicySpec{QueueName: testQueue, Retry: &messagingv1.RetrySpec{MaxRetries: -1}},
 			"must not be negative"),
-		Entry("Park without parkingQueueName", messagingv1.ResendPolicySpec{QueueName: "orders", Retry: &messagingv1.RetrySpec{
+		Entry("Park without parkingQueueName", messagingv1.ResendPolicySpec{QueueName: testQueue, Retry: &messagingv1.RetrySpec{
 			OnExhausted: messagingv1.ExhaustedActionPark}}, "required when onExhausted is Park"),
-		Entry("parkingQueueName with Leave", messagingv1.ResendPolicySpec{QueueName: "orders", Retry: &messagingv1.RetrySpec{
-			OnExhausted: messagingv1.ExhaustedActionLeave, ParkingQueueName: "orders.parked"}}, "only allowed when onExhausted is Park"),
-		Entry("parking into queueName", messagingv1.ResendPolicySpec{QueueName: "orders", Retry: &messagingv1.RetrySpec{
-			OnExhausted: messagingv1.ExhaustedActionPark, ParkingQueueName: "orders"}}, "must differ from queueName"),
-		Entry("parking into dlqName", messagingv1.ResendPolicySpec{QueueName: "orders", DLQName: "orders.dead", Retry: &messagingv1.RetrySpec{
-			OnExhausted: messagingv1.ExhaustedActionPark, ParkingQueueName: "orders.dead"}}, "must differ from dlqName"),
-		Entry("unknown onExhausted", messagingv1.ResendPolicySpec{QueueName: "orders", Retry: &messagingv1.RetrySpec{
+		Entry("parkingQueueName with Leave", messagingv1.ResendPolicySpec{QueueName: testQueue, Retry: &messagingv1.RetrySpec{
+			OnExhausted: messagingv1.ExhaustedActionLeave, ParkingQueueName: testParkingQueue}}, "only allowed when onExhausted is Park"),
+		Entry("parking into queueName", messagingv1.ResendPolicySpec{QueueName: testQueue, Retry: &messagingv1.RetrySpec{
+			OnExhausted: messagingv1.ExhaustedActionPark, ParkingQueueName: testQueue}}, "must differ from queueName"),
+		Entry("parking into dlqName", messagingv1.ResendPolicySpec{QueueName: testQueue, DLQName: testDLQ, Retry: &messagingv1.RetrySpec{
+			OnExhausted: messagingv1.ExhaustedActionPark, ParkingQueueName: testDLQ}}, "must differ from dlqName"),
+		Entry("unknown onExhausted", messagingv1.ResendPolicySpec{QueueName: testQueue, Retry: &messagingv1.RetrySpec{
 			OnExhausted: "Retry"}}, "must be Leave, Park or Discard"),
 	)
 })

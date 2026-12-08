@@ -1,8 +1,8 @@
 name: Release
 
 on:
-  push:
-    tags: ["v*"]
+  release:
+    types: [published]
 
 env:
   IMAGE: harbor.intropy.io/platform/message-resender
@@ -12,23 +12,29 @@ jobs:
   release-image:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: docker/login-action@v4
         with:
           registry: harbor.intropy.io
           username: ${{ secrets.HARBOR_USERNAME }}
           password: ${{ secrets.HARBOR_PASSWORD }}
       - name: Build and push
+        env:
+          PRERELEASE: ${{ github.event.release.prerelease }}
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          docker build -t "${IMAGE}:${VERSION}" -t "${IMAGE}:latest" .
+          docker build -t "${IMAGE}:${VERSION}" .
           docker push "${IMAGE}:${VERSION}"
-          docker push "${IMAGE}:latest"
+          # Pre-releases get only their version tag; latest tracks full releases.
+          if [ "${PRERELEASE}" != "true" ]; then
+            docker tag "${IMAGE}:${VERSION}" "${IMAGE}:latest"
+            docker push "${IMAGE}:latest"
+          fi
 
   release-chart:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: azure/setup-helm@v5
       - uses: docker/login-action@v4
         with:

@@ -14,6 +14,11 @@ import (
 	"github.com/integrio-intropy/message-resender/internal/cloudevent"
 )
 
+const (
+	jsonContentType = "application/json"
+	parkingQueue    = "products-parked"
+)
+
 // --- mocks ---
 
 type mockAcknowledger struct {
@@ -100,7 +105,7 @@ func makeDelivery(tag uint64, acker amqp.Acknowledger, deathTime time.Time, body
 			},
 		},
 		Body:        body,
-		ContentType: "application/json",
+		ContentType: jsonContentType,
 	}
 }
 
@@ -366,7 +371,7 @@ func TestDrain_PreservesMessageProperties(t *testing.T) {
 	acker := &mockAcknowledger{}
 
 	delivery := makeDelivery(1, acker, startTime.Add(-10*time.Minute), []byte(`{"id":1}`))
-	delivery.ContentType = "application/json"
+	delivery.ContentType = jsonContentType
 	delivery.CorrelationId = "corr-123"
 	delivery.MessageId = "msg-456"
 
@@ -379,7 +384,7 @@ func TestDrain_PreservesMessageProperties(t *testing.T) {
 		t.Fatalf("expected 1 published message")
 	}
 	pub := publisher.published[0]
-	if pub.ContentType != "application/json" {
+	if pub.ContentType != jsonContentType {
 		t.Errorf("expected ContentType preserved, got %s", pub.ContentType)
 	}
 	if pub.CorrelationId != "corr-123" {
@@ -544,7 +549,7 @@ func TestDrain_ExhaustedPark_PublishesUnchangedToParkingQueue(t *testing.T) {
 	publisher := &mockPublisher{}
 
 	result, err := runDrainWithRetry(getter, publisher,
-		broker.RetryPolicy{MaxRetries: 3, OnExhausted: broker.ExhaustedPark, ParkingQueue: "products-parked"}, startTime)
+		broker.RetryPolicy{MaxRetries: 3, OnExhausted: broker.ExhaustedPark, ParkingQueue: parkingQueue}, startTime)
 
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -553,7 +558,7 @@ func TestDrain_ExhaustedPark_PublishesUnchangedToParkingQueue(t *testing.T) {
 	if result != want {
 		t.Errorf("expected %+v, got %+v", want, result)
 	}
-	if len(publisher.queues) != 1 || publisher.queues[0] != "products-parked" {
+	if len(publisher.queues) != 1 || publisher.queues[0] != parkingQueue {
 		t.Errorf("expected publish to products-parked, got %v", publisher.queues)
 	}
 	if string(publisher.published[0].Body) != string(body) {
@@ -575,7 +580,7 @@ func TestDrain_ExhaustedPark_FailureStops(t *testing.T) {
 	publisher := &mockPublisher{err: parkErr}
 
 	result, err := runDrainWithRetry(getter, publisher,
-		broker.RetryPolicy{MaxRetries: 3, OnExhausted: broker.ExhaustedPark, ParkingQueue: "products-parked"}, startTime)
+		broker.RetryPolicy{MaxRetries: 3, OnExhausted: broker.ExhaustedPark, ParkingQueue: parkingQueue}, startTime)
 
 	if !errors.Is(err, parkErr) {
 		t.Fatalf("expected park error, got %v", err)
@@ -646,18 +651,19 @@ func TestDrain_NeverExhausted(t *testing.T) {
 }
 
 func TestDLQName_RejectsParkingIntoDLQ(t *testing.T) {
+	const queue = "orders"
 	b := &Broker{dlqPrefix: "dlq-"}
 	park := func(parkingQueue string) broker.RetryPolicy {
 		return broker.RetryPolicy{MaxRetries: 3, OnExhausted: broker.ExhaustedPark, ParkingQueue: parkingQueue}
 	}
 
-	if _, err := b.dlqName(broker.QueueInfo{QueueName: "orders", Retry: park("dlq-orders")}); !errors.Is(err, broker.ErrInvalidPolicy) {
+	if _, err := b.dlqName(broker.QueueInfo{QueueName: queue, Retry: park("dlq-orders")}); !errors.Is(err, broker.ErrInvalidPolicy) {
 		t.Errorf("expected ErrInvalidPolicy for derived DLQ, got %v", err)
 	}
-	if _, err := b.dlqName(broker.QueueInfo{QueueName: "orders", DLQOverride: "orders.dead", Retry: park("orders.dead")}); !errors.Is(err, broker.ErrInvalidPolicy) {
+	if _, err := b.dlqName(broker.QueueInfo{QueueName: queue, DLQOverride: "orders.dead", Retry: park("orders.dead")}); !errors.Is(err, broker.ErrInvalidPolicy) {
 		t.Errorf("expected ErrInvalidPolicy for DLQ override, got %v", err)
 	}
-	if name, err := b.dlqName(broker.QueueInfo{QueueName: "orders", Retry: park("orders-parked")}); err != nil || name != "dlq-orders" {
+	if name, err := b.dlqName(broker.QueueInfo{QueueName: queue, Retry: park("orders-parked")}); err != nil || name != "dlq-orders" {
 		t.Errorf("expected dlq-orders, got %q, %v", name, err)
 	}
 }
