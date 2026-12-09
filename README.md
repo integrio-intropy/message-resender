@@ -8,7 +8,7 @@ When a message consumer fails to process a message, the message broker routes it
 
 message-resender automates this: for each `ResendPolicy` custom resource, the operator periodically drains the corresponding DLQ and republishes messages to the origin queue. It tracks drain results in the resource status and exposes Prometheus metrics.
 
-A message is removed from the DLQ only after the broker has accepted the republished copy. If the origin queue is missing or rejects the message, the message stays in the DLQ, the drain stops, and the `ResendPolicy` reports `Ready=False` with reason `DrainFailed`.
+A message is removed from the DLQ only after the broker has accepted the republished copy. If the origin queue is missing or rejects the message, the message stays in the DLQ and is counted as failed. On RabbitMQ, the drain then stops and the `ResendPolicy` reports `Ready=False` with reason `DrainFailed`. On Azure Service Bus, the drain logs the failure and continues with the next message.
 
 ### Supported brokers
 
@@ -30,7 +30,7 @@ Both extensions are owned by message-resender, and nothing else should write the
 
 ### Prerequisites
 
-- Go 1.25+
+- Go 1.27+
 - Docker 17.03+
 - kubectl v1.11.3+
 - Access to a Kubernetes cluster
@@ -93,6 +93,7 @@ With an outdated CRD, the API server silently drops fields it does not know, suc
 | `--asb-namespace` | — | `ASB_NAMESPACE` | Azure Service Bus namespace (for managed identity) |
 | `--drain-interval` | `5m` | — | Interval between drain runs per queue |
 | `--max-concurrent-drains` | `10` | — | Maximum concurrent drain operations |
+| `--watch-namespaces` | — | — | Comma-separated namespaces to watch for `ResendPolicy` resources. Empty means cluster-wide |
 
 ### Prometheus metrics
 
@@ -102,7 +103,7 @@ All metrics carry `queue` and `host` labels.
 |--------|------|-------------|
 | `resend_messages_processed_total` | Counter | Messages dequeued from a DLQ and resent, parked or discarded |
 | `resend_messages_succeeded_total` | Counter | Messages successfully republished |
-| `resend_messages_failed_total` | Counter | Messages that failed to republish or park |
+| `resend_messages_failed_total` | Counter | Messages that failed to republish, park or discard |
 | `resend_messages_exhausted_total` | Counter | Messages that reached `maxRetries` and were parked or discarded. Extra label `action`: `park` or `discard` |
 | `resend_exhausted_messages` | Gauge | Messages that reached `maxRetries` and were left in the DLQ in the last drain run |
 | `resend_last_run_timestamp_seconds` | Gauge | Unix timestamp of last drain run |
@@ -152,6 +153,7 @@ A message is **exhausted** when the `retrycount` in its CloudEvent body has reac
 - Lowering `maxRetries` exhausts messages that are already past the new limit on the next drain run, without a resend carrying `lastretry`.
 - Raising `maxRetries` makes exhausted messages left in the DLQ eligible for resending again.
 - `parkingQueueName` must differ from the origin queue and the DLQ. Otherwise the policy reports `Ready=False` with reason `InvalidSpec`. For an Azure Service Bus topic subscription, it must also differ from the topic.
+- On Azure Service Bus, a message left in the DLQ comes back when its lock expires, and the drain run stops there. With many exhausted messages left in the DLQ, later messages may wait several runs before they are resent. Use `Park` or `Discard` to avoid this.
 
 ### Status
 
@@ -258,6 +260,21 @@ make test        # Unit tests + envtest
 make lint        # Lint with golangci-lint
 make manifests   # Regenerate CRDs and RBAC from markers
 ```
+
+CI runs on pull requests.
+
+After changing the CRD, copy `config/crd/bases/` to `charts/message-resender/crds/`.
+
+## Releasing
+
+Publish a GitHub release with a tag such as `v1.2.0`. The release workflow then pushes:
+
+- the image `harbor.intropy.io/platform/message-resender:1.2.0`
+- the Helm chart `message-resender` version `1.2.0` to `oci://harbor.intropy.io/platform-charts`
+
+A full release also moves the image's `latest` tag. A pre-release does not.
+
+Turning a pre-release into a full release does not run the workflow again, so `latest` stays where it was. Publish a new full release to move it.
 
 ## License
 
