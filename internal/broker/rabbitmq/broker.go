@@ -2,6 +2,7 @@ package rabbitmq
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -19,10 +20,64 @@ type messageGetter interface {
 	Get(queue string, autoAck bool) (amqp.Delivery, bool, error)
 }
 
-// messagePublisher publishes a message to a queue.
-// *amqp.Channel satisfies this interface.
+// messagePublisher publishes a message to a queue and reports whether the
+// broker accepted it. confirmingPublisher implements it.
 type messagePublisher interface {
-	Publish(exchange, key string, mandatory, immediate bool, msg amqp.Publishing) error
+	Publish(ctx context.Context, queue string, msg amqp.Publishing) error
+}
+
+// publishTimeout bounds how long a publish waits for the broker's confirm,
+// e.g. while a memory or disk alarm blocks publishing.
+const publishTimeout = 30 * time.Second
+
+// errNacked is returned when the broker rejects a published message, e.g.
+// because the queue is full and configured with overflow reject-publish.
+var errNacked = errors.New("rejected by broker")
+
+// confirmingPublisher publishes with mandatory routing in confirm mode, so a
+// message counts as published only once the broker has confirmed it and has
+// not returned it as unroutable.
+type confirmingPublisher struct {
+	ch      *amqp.Channel
+	returns chan amqp.Return
+}
+
+// newConfirmingPublisher puts ch into confirm mode and registers for returns.
+func newConfirmingPublisher(ch *amqp.Channel) (*confirmingPublisher, error) {
+	if err := ch.Confirm(false); err != nil {
+		return nil, fmt.Errorf("enable publisher confirms: %w", err)
+	}
+	// Messages are published one at a time, so one buffered return is enough.
+	// The buffer is required: the client blocks while delivering a return.
+	returns := ch.NotifyReturn(make(chan amqp.Return, 1))
+	return &confirmingPublisher{ch: ch, returns: returns}, nil
+}
+
+// Publish implements messagePublisher. The broker sends a return before the
+// confirm for the same message, so once the confirm has arrived any return
+// is already buffered and can be checked without waiting.
+func (p *confirmingPublisher) Publish(ctx context.Context, queue string, msg amqp.Publishing) error {
+	ctx, cancel := context.WithTimeout(ctx, publishTimeout)
+	defer cancel()
+
+	confirm, err := p.ch.PublishWithDeferredConfirmWithContext(ctx, "", queue, true, false, msg)
+	if err != nil {
+		return fmt.Errorf("publish to %s: %w", queue, err)
+	}
+	acked, err := confirm.WaitContext(ctx)
+	if err != nil {
+		return fmt.Errorf("wait for confirm from %s: %w", queue, err)
+	}
+	if !acked {
+		return fmt.Errorf("publish to %s: %w", queue, errNacked)
+	}
+
+	select {
+	case ret := <-p.returns:
+		return fmt.Errorf("publish to %s: returned as unroutable: %d %s", queue, ret.ReplyCode, ret.ReplyText)
+	default:
+		return nil
+	}
 }
 
 // Broker implements broker.Broker for RabbitMQ.
@@ -81,8 +136,13 @@ func (b *Broker) Drain(ctx context.Context, queue broker.QueueInfo, runStart tim
 		dlqName = b.dlqPrefix + queue.QueueName
 	}
 
+	publisher, err := newConfirmingPublisher(ch)
+	if err != nil {
+		return broker.DrainResult{}, fmt.Errorf("set up publisher for %s: %w", queue.QueueName, err)
+	}
+
 	ctx = logr.NewContext(ctx, b.logger)
-	return drain(ctx, ch, ch, queue.QueueName, dlqName, runStart)
+	return drain(ctx, ch, publisher, queue.QueueName, dlqName, runStart)
 }
 
 // Close releases the AMQP connection.
@@ -97,6 +157,9 @@ func (b *Broker) Close() error {
 
 // drain runs the DLQ drain loop. Separated from Broker for unit testing
 // with mock getter/publisher. The logger is extracted from ctx.
+//
+// A failed publish stops the run with an error: the message is requeued to
+// the head of the DLQ, so continuing would fetch the same message again.
 func drain(
 	ctx context.Context,
 	getter messageGetter,
@@ -106,6 +169,7 @@ func drain(
 ) (broker.DrainResult, error) {
 	var result broker.DrainResult
 	log := logr.FromContextOrDiscard(ctx).WithValues("queue", queueName, "dlq", dlqName)
+	ctx = logr.NewContext(ctx, log)
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -123,22 +187,23 @@ func drain(
 
 		result.Processed++
 
-		deathTime, err := parseDeathTime(msg)
-		if err != nil {
-			// No x-death header — message was manually placed on the DLQ.
-			// Republish directly without a boundary check.
-			publishAndAck(publisher, queueName, msg, &result, log)
-			continue
-		}
-
-		if !deathTime.Truncate(time.Second).Before(runStart.Truncate(time.Second)) {
+		// A message without an x-death header was placed on the DLQ manually
+		// and is republished without a boundary check.
+		if deathTime, err := parseDeathTime(msg); err == nil &&
+			!deathTime.Truncate(time.Second).Before(runStart.Truncate(time.Second)) {
 			log.Info("Reached message from current window, stopping",
 				"deathTime", deathTime, "runStart", runStart)
 			_ = msg.Nack(false, true)
 			break
 		}
 
-		publishAndAck(publisher, queueName, msg, &result, log)
+		if err := publishAndAck(ctx, publisher, queueName, msg, &result); err != nil {
+			if ctx.Err() != nil {
+				log.Info("Context cancelled, stopping drain")
+				return result, nil
+			}
+			return result, err
+		}
 	}
 
 	return result, nil
@@ -147,9 +212,15 @@ func drain(
 // publishAndAck publishes msg to the origin queue and acks it from the DLQ.
 // When the body is a structured CloudEvent, the retrycount extension is set
 // so the consumer sees the message as a retry. On publish failure the message
-// is nacked and requeued.
-func publishAndAck(publisher messagePublisher, queueName string, msg amqp.Delivery, result *broker.DrainResult, log logr.Logger) {
-	err := publisher.Publish("", queueName, false, false, amqp.Publishing{
+// is nacked and requeued, and the error is returned.
+func publishAndAck(
+	ctx context.Context,
+	publisher messagePublisher,
+	queueName string,
+	msg amqp.Delivery,
+	result *broker.DrainResult,
+) error {
+	err := publisher.Publish(ctx, queueName, amqp.Publishing{
 		// Headers intentionally omitted to strip x-death history.
 		ContentType:     msg.ContentType,
 		ContentEncoding: msg.ContentEncoding,
@@ -166,16 +237,16 @@ func publishAndAck(publisher messagePublisher, queueName string, msg amqp.Delive
 		Body:            cloudevent.IncrementRetryCount(msg.Body),
 	})
 	if err != nil {
-		log.Error(err, "Failed to publish message, requeuing", "queue", queueName)
 		_ = msg.Nack(false, true)
 		result.Failed++
-		return
+		return err
 	}
 
 	if err := msg.Ack(false); err != nil {
-		log.Error(err, "Failed to ack message")
+		logr.FromContextOrDiscard(ctx).Error(err, "Failed to ack message")
 	}
 	result.Succeeded++
+	return nil
 }
 
 func parseDeathTime(msg amqp.Delivery) (time.Time, error) {
