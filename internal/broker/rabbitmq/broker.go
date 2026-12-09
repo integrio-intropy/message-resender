@@ -10,6 +10,7 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 
 	"github.com/integrio-intropy/message-resender/internal/broker"
+	"github.com/integrio-intropy/message-resender/internal/cloudevent"
 )
 
 // messageGetter fetches individual messages from a queue synchronously.
@@ -144,7 +145,9 @@ func drain(
 }
 
 // publishAndAck publishes msg to the origin queue and acks it from the DLQ.
-// On publish failure the message is nacked and requeued.
+// When the body is a structured CloudEvent, the retrycount extension is set
+// so the consumer sees the message as a retry. On publish failure the message
+// is nacked and requeued.
 func publishAndAck(publisher messagePublisher, queueName string, msg amqp.Delivery, result *broker.DrainResult, log logr.Logger) {
 	err := publisher.Publish("", queueName, false, false, amqp.Publishing{
 		// Headers intentionally omitted to strip x-death history.
@@ -160,7 +163,7 @@ func publishAndAck(publisher messagePublisher, queueName string, msg amqp.Delive
 		Type:            msg.Type,
 		UserId:          msg.UserId,
 		AppId:           msg.AppId,
-		Body:            msg.Body,
+		Body:            cloudevent.IncrementRetryCount(msg.Body),
 	})
 	if err != nil {
 		log.Error(err, "Failed to publish message, requeuing", "queue", queueName)

@@ -1,9 +1,7 @@
 package servicebus
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -15,17 +13,10 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/integrio-intropy/message-resender/internal/broker"
+	"github.com/integrio-intropy/message-resender/internal/cloudevent"
 )
 
-const (
-	// retryCountExtensionName is the CloudEvent extension that consumers read
-	// to detect a retry. Dapr only exposes extensions from the CloudEvent in
-	// the message body, not from Service Bus application properties, and
-	// extension names cannot contain underscores.
-	retryCountExtensionName = "retrycount"
-	cloudEventSpecVersion   = "specversion"
-	receiveTimeout          = 10 * time.Second
-)
+const receiveTimeout = 10 * time.Second
 
 // messageReceiver abstracts the subset of *azservicebus.Receiver used by drain.
 // *azservicebus.Receiver satisfies this interface.
@@ -194,7 +185,7 @@ func drain(
 func mapMessage(msg *azservicebus.ReceivedMessage) *azservicebus.Message {
 	return &azservicebus.Message{
 		ApplicationProperties: msg.ApplicationProperties,
-		Body:                  setCloudEventRetryCount(msg.Body),
+		Body:                  cloudevent.IncrementRetryCount(msg.Body),
 		ContentType:           msg.ContentType,
 		CorrelationID:         msg.CorrelationID,
 		MessageID:             &msg.MessageID,
@@ -204,40 +195,4 @@ func mapMessage(msg *azservicebus.ReceivedMessage) *azservicebus.Message {
 		SessionID:             msg.SessionID,
 		Subject:               msg.Subject,
 	}
-}
-
-// parseCloudEvent decodes body as a structured-mode JSON CloudEvent. It
-// reports false when the body is not a JSON object with a specversion
-// attribute.
-func parseCloudEvent(body []byte) (map[string]json.RawMessage, bool) {
-	var event map[string]json.RawMessage
-	if err := json.Unmarshal(body, &event); err != nil {
-		return nil, false
-	}
-	if _, ok := event[cloudEventSpecVersion]; !ok {
-		return nil, false
-	}
-	return event, true
-}
-
-// setCloudEventRetryCount returns body with the retrycount extension set to
-// one more than its current value (or 1) when body is a structured
-// CloudEvent, and body unchanged otherwise. Other attributes and data are
-// kept as-is, though key order and whitespace may change.
-func setCloudEventRetryCount(body []byte) []byte {
-	event, ok := parseCloudEvent(body)
-	if !ok {
-		return body
-	}
-	retryCount := 0
-	_ = json.Unmarshal(event[retryCountExtensionName], &retryCount)
-	event[retryCountExtensionName] = json.RawMessage(fmt.Sprint(retryCount + 1))
-
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(event); err != nil {
-		return body
-	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
 }
