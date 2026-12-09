@@ -33,6 +33,8 @@ type ResendPolicyReconciler struct {
 // +kubebuilder:rbac:groups=messaging.intropy.io,resources=resendpolicies/status,verbs=get;update;patch
 
 const (
+	conditionReady = "Ready"
+
 	reasonDrainSucceeded = "DrainSucceeded"
 	reasonDrainFailed    = "DrainFailed"
 	reasonInvalidSpec    = "InvalidSpec"
@@ -92,7 +94,7 @@ func (r *ResendPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if drainErr != nil {
 		log.Error(drainErr, "drain failed", "queue", queueInfo.QueueName)
 		meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
-			Type:               "Ready",
+			Type:               conditionReady,
 			Status:             metav1.ConditionFalse,
 			ObservedGeneration: policy.Generation,
 			Reason:             reasonDrainFailed,
@@ -106,7 +108,7 @@ func (r *ResendPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			"failed", result.Failed,
 			"exhausted", result.Exhausted)
 		meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
-			Type:               "Ready",
+			Type:               conditionReady,
 			Status:             metav1.ConditionTrue,
 			ObservedGeneration: policy.Generation,
 			Reason:             reasonDrainSucceeded,
@@ -127,7 +129,7 @@ func (r *ResendPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request
 func (r *ResendPolicyReconciler) setInvalidSpec(ctx context.Context, policy *messagingv1.ResendPolicy, err error) {
 	policy.Status.ObservedGeneration = policy.Generation
 	meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
-		Type:               "Ready",
+		Type:               conditionReady,
 		Status:             metav1.ConditionFalse,
 		ObservedGeneration: policy.Generation,
 		Reason:             reasonInvalidSpec,

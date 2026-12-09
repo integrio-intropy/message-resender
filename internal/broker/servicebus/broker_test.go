@@ -14,6 +14,8 @@ import (
 	"github.com/integrio-intropy/message-resender/internal/cloudevent"
 )
 
+const testMessageID = "msg-1"
+
 // --- mocks ---
 
 type mockReceiver struct {
@@ -124,7 +126,7 @@ func TestDrain_AllMessagesBeforeStartTime(t *testing.T) {
 
 	receiver := &mockReceiver{
 		batches: [][]*azservicebus.ReceivedMessage{
-			{makeMessage(startTime.Add(-10*time.Minute), []byte(`{"id":1}`), "msg-1")},
+			{makeMessage(startTime.Add(-10*time.Minute), []byte(`{"id":1}`), testMessageID)},
 			{makeMessage(startTime.Add(-5*time.Minute), []byte(`{"id":2}`), "msg-2")},
 		},
 	}
@@ -155,7 +157,7 @@ func TestDrain_AllMessagesBeforeStartTime(t *testing.T) {
 func TestDrain_StopsAtBoundaryMessage(t *testing.T) {
 	startTime := time.Now()
 
-	msg1 := makeMessage(startTime.Add(-10*time.Minute), []byte(`{"id":1}`), "msg-1")
+	msg1 := makeMessage(startTime.Add(-10*time.Minute), []byte(`{"id":1}`), testMessageID)
 	msg2 := makeMessage(startTime, []byte(`{"id":2}`), "msg-2")
 
 	receiver := &mockReceiver{
@@ -191,7 +193,7 @@ func TestDrain_SendFailure_LeavesInDLQ(t *testing.T) {
 
 	receiver := &mockReceiver{
 		batches: [][]*azservicebus.ReceivedMessage{
-			{makeMessage(startTime.Add(-10*time.Minute), []byte(`{"id":1}`), "msg-1")},
+			{makeMessage(startTime.Add(-10*time.Minute), []byte(`{"id":1}`), testMessageID)},
 			{makeMessage(startTime.Add(-5*time.Minute), []byte(`{"id":2}`), "msg-2")},
 		},
 	}
@@ -219,7 +221,7 @@ func TestDrain_CompleteFailure_CountsAsFailed(t *testing.T) {
 
 	receiver := &mockReceiver{
 		batches: [][]*azservicebus.ReceivedMessage{
-			{makeMessage(startTime.Add(-10*time.Minute), []byte(`{"id":1}`), "msg-1")},
+			{makeMessage(startTime.Add(-10*time.Minute), []byte(`{"id":1}`), testMessageID)},
 		},
 		completeErr: fmt.Errorf("lock lost"),
 	}
@@ -269,7 +271,7 @@ func TestDrain_ContextCancelled_StopsGracefully(t *testing.T) {
 	startTime := time.Now()
 	receiver := &mockReceiver{
 		batches: [][]*azservicebus.ReceivedMessage{
-			{makeMessage(startTime.Add(-10*time.Minute), []byte(`{"id":1}`), "msg-1")},
+			{makeMessage(startTime.Add(-10*time.Minute), []byte(`{"id":1}`), testMessageID)},
 		},
 	}
 	sender := &mockSender{}
@@ -295,7 +297,7 @@ func TestDrain_PreservesMessageProperties(t *testing.T) {
 	sessionID := "session-1"
 	subject := "test-subject"
 
-	msg := makeMessage(startTime.Add(-10*time.Minute), []byte(`{"id":1}`), "msg-1")
+	msg := makeMessage(startTime.Add(-10*time.Minute), []byte(`{"id":1}`), testMessageID)
 	msg.ContentType = &contentType
 	msg.CorrelationID = &correlationID
 	msg.PartitionKey = &partitionKey
@@ -323,7 +325,7 @@ func TestDrain_PreservesMessageProperties(t *testing.T) {
 	if sent.CorrelationID == nil || *sent.CorrelationID != "corr-123" {
 		t.Errorf("expected CorrelationID preserved, got %v", sent.CorrelationID)
 	}
-	if sent.MessageID == nil || *sent.MessageID != "msg-1" {
+	if sent.MessageID == nil || *sent.MessageID != testMessageID {
 		t.Errorf("expected MessageID preserved, got %v", sent.MessageID)
 	}
 	if sent.PartitionKey == nil || *sent.PartitionKey != "pk-1" {
@@ -354,7 +356,7 @@ func TestDrain_NilEnqueuedTime_StopsDrain(t *testing.T) {
 	msg := &azservicebus.ReceivedMessage{
 		EnqueuedTime: nil,
 		Body:         []byte(`{"id":1}`),
-		MessageID:    "msg-1",
+		MessageID:    testMessageID,
 	}
 
 	receiver := &mockReceiver{
@@ -401,7 +403,7 @@ func TestParseQueueName_TopicSubscription(t *testing.T) {
 func TestMapMessage_SetsCloudEventRetryCount(t *testing.T) {
 	msg := &azservicebus.ReceivedMessage{
 		Body:      []byte(`{"specversion":"1.0","id":"evt-1","retrycount":1}`),
-		MessageID: "msg-1",
+		MessageID: testMessageID,
 	}
 
 	mapped := mapMessage(msg, cloudevent.MarkResend(msg.Body, 0))
