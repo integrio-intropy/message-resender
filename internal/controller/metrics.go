@@ -3,6 +3,8 @@ package controller
 import (
 	"github.com/prometheus/client_golang/prometheus"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
+
+	"github.com/integrio-intropy/message-resender/internal/broker"
 )
 
 // Metrics holds Prometheus metrics for the message-resender controller.
@@ -13,6 +15,8 @@ type Metrics struct {
 	failed    *prometheus.CounterVec
 	lastRun   *prometheus.GaugeVec
 	duration  *prometheus.HistogramVec
+	exhausted *prometheus.CounterVec
+	left      *prometheus.GaugeVec
 }
 
 var labels = []string{"queue", "host"}
@@ -44,6 +48,14 @@ func NewMetrics(host string) *Metrics {
 			Help:    "Duration of each DLQ drain run per queue.",
 			Buckets: prometheus.DefBuckets,
 		}, labels),
+		exhausted: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "resend_messages_exhausted_total",
+			Help: "Total number of messages that reached maxRetries and were parked or discarded.",
+		}, []string{"queue", "host", "action"}),
+		left: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "resend_exhausted_messages",
+			Help: "Number of messages that reached maxRetries and were left in the DLQ in the last drain run.",
+		}, labels),
 	}
 
 	metrics.Registry.MustRegister(
@@ -52,16 +64,25 @@ func NewMetrics(host string) *Metrics {
 		m.failed,
 		m.lastRun,
 		m.duration,
+		m.exhausted,
+		m.left,
 	)
 
 	return m
 }
 
 // RecordDrain records all metrics for a completed drain run.
-func (m *Metrics) RecordDrain(queue string, processed, succeeded, failed int64, durationSeconds float64) {
-	m.processed.WithLabelValues(queue, m.host).Add(float64(processed))
-	m.succeeded.WithLabelValues(queue, m.host).Add(float64(succeeded))
-	m.failed.WithLabelValues(queue, m.host).Add(float64(failed))
+func (m *Metrics) RecordDrain(queue string, result broker.DrainResult, durationSeconds float64) {
+	m.processed.WithLabelValues(queue, m.host).Add(float64(result.Processed))
+	m.succeeded.WithLabelValues(queue, m.host).Add(float64(result.Succeeded))
+	m.failed.WithLabelValues(queue, m.host).Add(float64(result.Failed))
 	m.lastRun.WithLabelValues(queue, m.host).SetToCurrentTime()
 	m.duration.WithLabelValues(queue, m.host).Observe(durationSeconds)
+	if result.Parked > 0 {
+		m.exhausted.WithLabelValues(queue, m.host, "park").Add(float64(result.Parked))
+	}
+	if result.Discarded > 0 {
+		m.exhausted.WithLabelValues(queue, m.host, "discard").Add(float64(result.Discarded))
+	}
+	m.left.WithLabelValues(queue, m.host).Set(float64(result.Left()))
 }

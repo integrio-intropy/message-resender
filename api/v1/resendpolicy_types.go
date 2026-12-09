@@ -5,6 +5,8 @@ import (
 )
 
 // ResendPolicySpec defines the desired state of ResendPolicy.
+// +kubebuilder:validation:XValidation:rule="!has(self.retry) || !has(self.retry.parkingQueueName) || self.retry.parkingQueueName != self.queueName",message="retry.parkingQueueName must differ from queueName"
+// +kubebuilder:validation:XValidation:rule="!has(self.retry) || !has(self.retry.parkingQueueName) || !has(self.dlqName) || self.retry.parkingQueueName != self.dlqName",message="retry.parkingQueueName must differ from dlqName"
 type ResendPolicySpec struct {
 	// queueName is the origin queue whose dead-letter queue should be drained.
 	// +kubebuilder:validation:MinLength=1
@@ -14,6 +16,52 @@ type ResendPolicySpec struct {
 	// When omitted, the DLQ name is derived as <dlqPrefix><queueName>.
 	// +optional
 	DLQName string `json:"dlqName,omitempty"`
+
+	// retry limits how many times a message is resent. When omitted, messages
+	// are resent without limit.
+	// +optional
+	Retry *RetrySpec `json:"retry,omitempty"`
+}
+
+// ExhaustedAction is what happens to a message that has reached maxRetries.
+// +kubebuilder:validation:Enum=Leave;Park;Discard
+type ExhaustedAction string
+
+const (
+	// ExhaustedActionLeave leaves the message in the dead-letter queue.
+	ExhaustedActionLeave ExhaustedAction = "Leave"
+	// ExhaustedActionPark moves the message to parkingQueueName.
+	ExhaustedActionPark ExhaustedAction = "Park"
+	// ExhaustedActionDiscard removes the message from the dead-letter queue.
+	ExhaustedActionDiscard ExhaustedAction = "Discard"
+)
+
+// RetrySpec limits how many times a message is resent.
+//
+// The resend count is the retrycount extension of a structured CloudEvent
+// body. Messages that are not structured CloudEvents are resent without
+// limit.
+// +kubebuilder:validation:XValidation:rule="self.onExhausted == 'Park' ? has(self.parkingQueueName) : !has(self.parkingQueueName)",message="parkingQueueName is required when onExhausted is Park, and not allowed otherwise"
+type RetrySpec struct {
+	// maxRetries is the number of times a message is resent. A message whose
+	// retrycount has reached maxRetries is exhausted and handled according
+	// to onExhausted. 0 or omitted means no limit.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	MaxRetries int32 `json:"maxRetries,omitempty"`
+
+	// onExhausted is what happens to an exhausted message: Leave keeps it in
+	// the dead-letter queue, Park moves it to parkingQueueName, and Discard
+	// removes it.
+	// +kubebuilder:default=Leave
+	// +optional
+	OnExhausted ExhaustedAction `json:"onExhausted,omitempty"`
+
+	// parkingQueueName is the queue exhausted messages are moved to. It is
+	// required when onExhausted is Park and must already exist.
+	// +kubebuilder:validation:MinLength=1
+	// +optional
+	ParkingQueueName string `json:"parkingQueueName,omitempty"`
 }
 
 // QueueStats reports message counts from the last drain cycle.
@@ -26,6 +74,11 @@ type QueueStats struct {
 
 	// failed is the number of messages that could not be republished.
 	Failed int64 `json:"failed"`
+
+	// exhausted is the number of messages that had reached maxRetries and
+	// were left, parked or discarded instead of republished.
+	// +optional
+	Exhausted int64 `json:"exhausted,omitempty"`
 }
 
 // ResendPolicyStatus defines the observed state of ResendPolicy.

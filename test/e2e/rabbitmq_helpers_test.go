@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
-	"strconv"
 	"strings"
 	"time"
 
@@ -100,6 +99,34 @@ func listQueues(podName string) map[string]int {
 	return counts
 }
 
+// publishPayload publishes one message with the given payload to a queue.
+func publishPayload(podName, queueName, payload string) {
+	_, err := rabbitmqAdmin(podName, "publish",
+		fmt.Sprintf("routing_key=%s", queueName),
+		fmt.Sprintf("payload=%s", payload),
+	)
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to publish to %s", queueName)
+}
+
+// peekCloudEvent returns the body of the first message in a queue, decoded
+// as a JSON object, and leaves the message in the queue.
+func peekCloudEvent(podName, queueName string) map[string]any {
+	output, err := rabbitmqAdmin(podName, "--format=raw_json", "get",
+		fmt.Sprintf("queue=%s", queueName), "ackmode=ack_requeue_true", "count=1")
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to get message from %s", queueName)
+
+	var messages []struct {
+		Payload string `json:"payload"`
+	}
+	ExpectWithOffset(1, json.Unmarshal([]byte(output), &messages)).To(Succeed(), "Failed to parse messages from %s", queueName)
+	ExpectWithOffset(1, messages).To(HaveLen(1), "Expected a message in %s", queueName)
+
+	var event map[string]any
+	ExpectWithOffset(1, json.Unmarshal([]byte(messages[0].Payload), &event)).To(Succeed(),
+		"Expected a JSON body in %s, got %s", queueName, messages[0].Payload)
+	return event
+}
+
 // getQueueMessageCount returns the number of messages in a queue.
 func getQueueMessageCount(podName, queueName string) int {
 	counts := listQueues(podName)
@@ -131,6 +158,26 @@ metadata:
 spec:
   queueName: %s
 `, name, ns, queueName)
+
+	cmd := exec.Command("kubectl", "apply", "-f", "-")
+	cmd.Stdin = strings.NewReader(yaml)
+	_, err := utils.Run(cmd)
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to apply ResendPolicy %s", name)
+}
+
+// applyResendPolicyWithRetry creates a ResendPolicy CR with the given retry
+// spec, written as YAML lines indented under retry.
+func applyResendPolicyWithRetry(name, ns, queueName, retry string) {
+	yaml := fmt.Sprintf(`apiVersion: messaging.intropy.io/v1
+kind: ResendPolicy
+metadata:
+  name: %s
+  namespace: %s
+spec:
+  queueName: %s
+  retry:
+%s
+`, name, ns, queueName, retry)
 
 	cmd := exec.Command("kubectl", "apply", "-f", "-")
 	cmd.Stdin = strings.NewReader(yaml)
@@ -177,33 +224,22 @@ func waitForResendPolicyCondition(name, ns, status, reason string) {
 
 // resendPolicyStats holds the lastRunStats from a ResendPolicy status.
 type resendPolicyStats struct {
-	Processed int64
-	Succeeded int64
-	Failed    int64
+	Processed int64 `json:"processed"`
+	Succeeded int64 `json:"succeeded"`
+	Failed    int64 `json:"failed"`
+	Exhausted int64 `json:"exhausted"`
 }
 
 // getResendPolicyLastRunStats returns the lastRunStats from the ResendPolicy status.
 func getResendPolicyLastRunStats(name, ns string) resendPolicyStats {
 	cmd := exec.Command("kubectl", "get", "resendpolicy", name,
 		"-n", ns,
-		"-o", "jsonpath={.status.lastRunStats.processed} {.status.lastRunStats.succeeded} {.status.lastRunStats.failed}",
+		"-o", "jsonpath={.status.lastRunStats}",
 	)
 	output, err := utils.Run(cmd)
 	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to get lastRunStats for %s", name)
 
-	parts := strings.Fields(strings.TrimSpace(output))
-	ExpectWithOffset(1, parts).To(HaveLen(3), "Expected 3 stats fields, got: %q", output)
-
-	processed, err := strconv.ParseInt(parts[0], 10, 64)
-	ExpectWithOffset(1, err).NotTo(HaveOccurred())
-	succeeded, err := strconv.ParseInt(parts[1], 10, 64)
-	ExpectWithOffset(1, err).NotTo(HaveOccurred())
-	failed, err := strconv.ParseInt(parts[2], 10, 64)
-	ExpectWithOffset(1, err).NotTo(HaveOccurred())
-
-	return resendPolicyStats{
-		Processed: processed,
-		Succeeded: succeeded,
-		Failed:    failed,
-	}
+	var stats resendPolicyStats
+	ExpectWithOffset(1, json.Unmarshal([]byte(output), &stats)).To(Succeed(), "Failed to parse lastRunStats: %q", output)
+	return stats
 }

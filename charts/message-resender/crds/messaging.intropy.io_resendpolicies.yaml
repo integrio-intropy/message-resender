@@ -32,7 +32,8 @@ spec:
       openAPIV3Schema:
         description: |-
           ResendPolicy is the Schema for the resendpolicies API.
-          It registers a single RabbitMQ queue for periodic dead-letter draining.
+          It registers a single queue for periodic dead-letter draining
+          across any supported message broker (RabbitMQ, Azure Service Bus).
         properties:
           apiVersion:
             description: |-
@@ -64,9 +65,52 @@ spec:
                   should be drained.
                 minLength: 1
                 type: string
+              retry:
+                description: |-
+                  retry limits how many times a message is resent. When omitted, messages
+                  are resent without limit.
+                properties:
+                  maxRetries:
+                    description: |-
+                      maxRetries is the number of times a message is resent. A message whose
+                      retrycount has reached maxRetries is exhausted and handled according
+                      to onExhausted. 0 or omitted means no limit.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  onExhausted:
+                    default: Leave
+                    description: |-
+                      onExhausted is what happens to an exhausted message: Leave keeps it in
+                      the dead-letter queue, Park moves it to parkingQueueName, and Discard
+                      removes it.
+                    enum:
+                    - Leave
+                    - Park
+                    - Discard
+                    type: string
+                  parkingQueueName:
+                    description: |-
+                      parkingQueueName is the queue exhausted messages are moved to. It is
+                      required when onExhausted is Park and must already exist.
+                    minLength: 1
+                    type: string
+                type: object
+                x-kubernetes-validations:
+                - message: parkingQueueName is required when onExhausted is Park,
+                    and not allowed otherwise
+                  rule: 'self.onExhausted == ''Park'' ? has(self.parkingQueueName)
+                    : !has(self.parkingQueueName)'
             required:
             - queueName
             type: object
+            x-kubernetes-validations:
+            - message: retry.parkingQueueName must differ from queueName
+              rule: '!has(self.retry) || !has(self.retry.parkingQueueName) || self.retry.parkingQueueName
+                != self.queueName'
+            - message: retry.parkingQueueName must differ from dlqName
+              rule: '!has(self.retry) || !has(self.retry.parkingQueueName) || !has(self.dlqName)
+                || self.retry.parkingQueueName != self.dlqName'
           status:
             description: status defines the observed state of ResendPolicy
             properties:
@@ -136,6 +180,12 @@ spec:
                 description: lastRunStats reports message counts from the most recent
                   drain cycle.
                 properties:
+                  exhausted:
+                    description: |-
+                      exhausted is the number of messages that had reached maxRetries and
+                      were left, parked or discarded instead of republished.
+                    format: int64
+                    type: integer
                   failed:
                     description: failed is the number of messages that could not be
                       republished.

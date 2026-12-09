@@ -3,6 +3,7 @@ package servicebus
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -21,6 +22,12 @@ type mockReceiver struct {
 	err         error
 	completed   []*azservicebus.ReceivedMessage
 	completeErr error
+	abandoned   []*azservicebus.ReceivedMessage
+}
+
+func (m *mockReceiver) AbandonMessage(_ context.Context, msg *azservicebus.ReceivedMessage, _ *azservicebus.AbandonMessageOptions) error {
+	m.abandoned = append(m.abandoned, msg)
+	return nil
 }
 
 func (m *mockReceiver) ReceiveMessages(_ context.Context, _ int, _ *azservicebus.ReceiveMessagesOptions) ([]*azservicebus.ReceivedMessage, error) {
@@ -68,7 +75,29 @@ func makeMessage(enqueuedTime time.Time, body []byte, msgID string) *azservicebu
 }
 
 func runTestDrain(receiver messageReceiver, sender messageSender, startTime time.Time) (broker.DrainResult, error) {
-	return drain(context.Background(), receiver, sender, "test-queue", startTime)
+	return drain(context.Background(), receiver, sender, nil, "test-queue", broker.RetryPolicy{}, startTime)
+}
+
+func runTestDrainWithRetry(receiver messageReceiver, sender, parkingSender messageSender, retry broker.RetryPolicy, startTime time.Time) (broker.DrainResult, error) {
+	return drain(context.Background(), receiver, sender, parkingSender, "test-queue", retry, startTime)
+}
+
+// makeCloudEvent returns a DLQ message whose body is a structured CloudEvent
+// with the given retrycount.
+func makeCloudEvent(enqueuedTime time.Time, seq int64, retryCount int) *azservicebus.ReceivedMessage {
+	msg := makeMessage(enqueuedTime,
+		fmt.Appendf(nil, `{"specversion":"1.0","id":"evt-%d","retrycount":%d}`, seq, retryCount),
+		fmt.Sprintf("msg-%d", seq))
+	msg.SequenceNumber = &seq
+	return msg
+}
+
+func batches(msgs ...*azservicebus.ReceivedMessage) [][]*azservicebus.ReceivedMessage {
+	out := make([][]*azservicebus.ReceivedMessage, len(msgs))
+	for i, msg := range msgs {
+		out[i] = []*azservicebus.ReceivedMessage{msg}
+	}
+	return out
 }
 
 // --- tests ---
@@ -245,7 +274,7 @@ func TestDrain_ContextCancelled_StopsGracefully(t *testing.T) {
 	}
 	sender := &mockSender{}
 
-	result, err := drain(ctx, receiver, sender, "test-queue", startTime)
+	result, err := drain(ctx, receiver, sender, nil, "test-queue", broker.RetryPolicy{}, startTime)
 
 	if err != nil {
 		t.Fatalf("expected nil error on context cancel, got %v", err)
@@ -375,7 +404,7 @@ func TestMapMessage_SetsCloudEventRetryCount(t *testing.T) {
 		MessageID: "msg-1",
 	}
 
-	mapped := mapMessage(msg)
+	mapped := mapMessage(msg, cloudevent.MarkResend(msg.Body, 0))
 
 	var event map[string]json.RawMessage
 	if err := json.Unmarshal(mapped.Body, &event); err != nil {
@@ -383,5 +412,161 @@ func TestMapMessage_SetsCloudEventRetryCount(t *testing.T) {
 	}
 	if got := string(event[cloudevent.RetryCountExtension]); got != "2" {
 		t.Errorf("expected retrycount=2, got %q", got)
+	}
+}
+
+func TestDrain_LastResendSetsLastRetry(t *testing.T) {
+	startTime := time.Now()
+	receiver := &mockReceiver{batches: batches(makeCloudEvent(startTime.Add(-10*time.Minute), 1, 2))}
+	sender := &mockSender{}
+
+	_, err := runTestDrainWithRetry(receiver, sender, nil, broker.RetryPolicy{MaxRetries: 3}, startTime)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(sender.sent) != 1 {
+		t.Fatalf("expected 1 sent message, got %d", len(sender.sent))
+	}
+	var event map[string]json.RawMessage
+	if err := json.Unmarshal(sender.sent[0].Body, &event); err != nil {
+		t.Fatalf("expected JSON body, got %s: %v", sender.sent[0].Body, err)
+	}
+	if got := string(event[cloudevent.LastRetryExtension]); got != "true" {
+		t.Errorf("expected lastretry=true, got %q", got)
+	}
+}
+
+func TestDrain_ExhaustedLeave_AbandonsAtEndOfRun(t *testing.T) {
+	startTime := time.Now()
+	exhausted := makeCloudEvent(startTime.Add(-10*time.Minute), 1, 3)
+	retryable := makeCloudEvent(startTime.Add(-5*time.Minute), 2, 1)
+	receiver := &mockReceiver{batches: batches(exhausted, retryable)}
+	sender := &mockSender{}
+
+	result, err := runTestDrainWithRetry(receiver, sender, nil,
+		broker.RetryPolicy{MaxRetries: 3, OnExhausted: broker.ExhaustedLeave}, startTime)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := broker.DrainResult{Processed: 1, Succeeded: 1, Exhausted: 1}
+	if result != want {
+		t.Errorf("expected %+v, got %+v", want, result)
+	}
+	if len(receiver.completed) != 1 || receiver.completed[0] != retryable {
+		t.Errorf("expected only the retryable message completed, got %v", receiver.completed)
+	}
+	if len(receiver.abandoned) != 1 || receiver.abandoned[0] != exhausted {
+		t.Errorf("expected the exhausted message abandoned, got %v", receiver.abandoned)
+	}
+}
+
+func TestDrain_ExhaustedLeave_StopsWhenHeldMessageReappears(t *testing.T) {
+	startTime := time.Now()
+	exhausted := makeCloudEvent(startTime.Add(-10*time.Minute), 1, 3)
+	// The lock expired and the same message is received again.
+	again := makeCloudEvent(startTime.Add(-10*time.Minute), 1, 3)
+	never := makeCloudEvent(startTime.Add(-5*time.Minute), 2, 1)
+	receiver := &mockReceiver{batches: batches(exhausted, again, never)}
+	sender := &mockSender{}
+
+	result, err := runTestDrainWithRetry(receiver, sender, nil, broker.RetryPolicy{MaxRetries: 3}, startTime)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if result.Exhausted != 1 {
+		t.Errorf("expected the exhausted message counted once, got %+v", result)
+	}
+	if len(sender.sent) != 0 {
+		t.Errorf("expected the run to stop before later messages, got %d sent", len(sender.sent))
+	}
+}
+
+func TestDrain_ExhaustedPark_SendsUnchangedToParkingQueue(t *testing.T) {
+	startTime := time.Now()
+	msg := makeCloudEvent(startTime.Add(-10*time.Minute), 1, 3)
+	receiver := &mockReceiver{batches: batches(msg)}
+	sender := &mockSender{}
+	parkingSender := &mockSender{}
+
+	result, err := runTestDrainWithRetry(receiver, sender, parkingSender,
+		broker.RetryPolicy{MaxRetries: 3, OnExhausted: broker.ExhaustedPark, ParkingQueue: "test-queue-parked"}, startTime)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := broker.DrainResult{Processed: 1, Exhausted: 1, Parked: 1}
+	if result != want {
+		t.Errorf("expected %+v, got %+v", want, result)
+	}
+	if len(sender.sent) != 0 {
+		t.Errorf("expected nothing resent to the origin queue, got %d", len(sender.sent))
+	}
+	if len(parkingSender.sent) != 1 || string(parkingSender.sent[0].Body) != string(msg.Body) {
+		t.Errorf("expected body sent unchanged to the parking queue, got %v", parkingSender.sent)
+	}
+	if len(receiver.completed) != 1 {
+		t.Errorf("expected parked message completed, got %d", len(receiver.completed))
+	}
+}
+
+func TestDrain_ExhaustedPark_FailureStops(t *testing.T) {
+	startTime := time.Now()
+	receiver := &mockReceiver{batches: batches(
+		makeCloudEvent(startTime.Add(-10*time.Minute), 1, 3),
+		makeCloudEvent(startTime.Add(-5*time.Minute), 2, 1),
+	)}
+	sender := &mockSender{}
+	parkErr := errors.New("entity not found")
+	parkingSender := &mockSender{err: parkErr}
+
+	result, err := runTestDrainWithRetry(receiver, sender, parkingSender,
+		broker.RetryPolicy{MaxRetries: 3, OnExhausted: broker.ExhaustedPark, ParkingQueue: "missing"}, startTime)
+
+	if !errors.Is(err, parkErr) {
+		t.Fatalf("expected park error, got %v", err)
+	}
+	want := broker.DrainResult{Processed: 1, Failed: 1, Exhausted: 1}
+	if result != want {
+		t.Errorf("expected %+v, got %+v", want, result)
+	}
+	if len(receiver.completed) != 0 || len(sender.sent) != 0 {
+		t.Errorf("expected nothing completed or resent, got %d completed, %d sent", len(receiver.completed), len(sender.sent))
+	}
+}
+
+func TestDrain_ExhaustedDiscard_CompletesWithoutSending(t *testing.T) {
+	startTime := time.Now()
+	receiver := &mockReceiver{batches: batches(makeCloudEvent(startTime.Add(-10*time.Minute), 1, 4))}
+	sender := &mockSender{}
+
+	result, err := runTestDrainWithRetry(receiver, sender, nil,
+		broker.RetryPolicy{MaxRetries: 3, OnExhausted: broker.ExhaustedDiscard}, startTime)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := broker.DrainResult{Processed: 1, Exhausted: 1, Discarded: 1}
+	if result != want {
+		t.Errorf("expected %+v, got %+v", want, result)
+	}
+	if len(sender.sent) != 0 || len(receiver.completed) != 1 {
+		t.Errorf("expected 0 sent and 1 completed, got %d sent, %d completed", len(sender.sent), len(receiver.completed))
+	}
+}
+
+func TestValidatePolicy_RejectsParkingIntoOriginTopic(t *testing.T) {
+	park := broker.RetryPolicy{MaxRetries: 3, OnExhausted: broker.ExhaustedPark, ParkingQueue: "orders-topic"}
+
+	err := validatePolicy(broker.QueueInfo{QueueName: "orders-topic/processor", Retry: park})
+	if !errors.Is(err, broker.ErrInvalidPolicy) {
+		t.Errorf("expected ErrInvalidPolicy, got %v", err)
+	}
+
+	park.ParkingQueue = "orders-parked"
+	if err := validatePolicy(broker.QueueInfo{QueueName: "orders-topic/processor", Retry: park}); err != nil {
+		t.Errorf("expected valid policy, got %v", err)
 	}
 }
