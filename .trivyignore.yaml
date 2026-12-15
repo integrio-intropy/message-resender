@@ -1,0 +1,13 @@
+# CVEs the image scan skips: fixable HIGH or CRITICAL CVEs we cannot fix right away.
+#
+# Every entry needs:
+#   statement:  why we skip it, and where the fix is tracked
+#   expired_at: when the skip ends, at most 45 days ahead. After this date
+#               Trivy applies the CVE again and the release stops.
+#
+# Example:
+#   vulnerabilities:
+#     - id: CVE-2026-12345
+#       statement: No fixed base image yet. Tracked in INTROPY-123.
+#       expired_at: 2027-01-31
+vulnerabilities: []

@@ -261,20 +261,82 @@ make lint        # Lint with golangci-lint
 make manifests   # Regenerate CRDs and RBAC from markers
 ```
 
-CI runs on pull requests.
+CI runs on pull requests and on pushes to `main`. It also builds the image and scans it for CVEs. See [Vulnerability scanning](#vulnerability-scanning).
 
 After changing the CRD, copy `config/crd/bases/` to `charts/message-resender/crds/`.
 
+AI coding agents: see [AGENTS.md](AGENTS.md). `CLAUDE.md` points to it.
+
 ## Releasing
 
-Publish a GitHub release with a tag such as `v1.2.0`. The release workflow then pushes:
+Only admins can release. A release starts when an admin pushes a version tag:
 
-- the image `harbor.intropy.io/platform/message-resender:1.2.0`
-- the Helm chart `message-resender` version `1.2.0` to `oci://harbor.intropy.io/platform-charts`
+```sh
+git checkout main && git pull
+git tag v1.2.0
+git push origin v1.2.0
+```
 
-A full release also moves the image's `latest` tag. A pre-release does not.
+| Tag | Use for | Allowed from |
+|---|---|---|
+| `vX.Y.Z` | Final release | A commit on `main` |
+| `vX.Y.Z-rc.N` | Release candidate (pre-release) | Any branch |
 
-Turning a pre-release into a full release does not run the workflow again, so `latest` stays where it was. Publish a new full release to move it.
+The release workflow runs these steps in order. Each step runs only if the one before it passed:
+
+1. **Validate** the tag format. A final release must be on `main`.
+2. **Test** with `make test`.
+3. **Build and scan** the image. The release stops here if the image has a fixable HIGH or CRITICAL CVE.
+4. **Push the image** `harbor.intropy.io/platform/message-resender:1.2.0`. Final releases also move `latest`.
+5. **Push the Helm chart** `message-resender` version `1.2.0` to `oci://harbor.intropy.io/platform-charts`.
+6. **Create the GitHub release** with generated release notes. Release candidates are marked as pre-releases.
+
+Nothing is published until the scan has passed. The image pushed in step 4 is the image scanned in step 3.
+
+Do not use "Publish release" in the GitHub UI. It does not start a release, and the workflow fails if a GitHub release for the tag already exists.
+
+### When a release fails
+
+If the release stops before step 4, nothing has been published. Only the tag exists. Fix the problem, then either:
+
+- release the next version (for example `v1.2.1`, or `v1.2.0-rc.2` for a release candidate), or
+- delete the tag and push it again on the fixed commit (admins only):
+
+  ```sh
+  git push --delete origin v1.2.0
+  git tag -d v1.2.0
+  git tag v1.2.0 <fixed-commit>
+  git push origin v1.2.0
+  ```
+
+If it stops after step 4, the image was already published. Release the next version instead of reusing the tag.
+
+## Vulnerability scanning
+
+Every pull request, every push to `main` and every release scans the image with [Trivy](https://trivy.dev). The scan covers the base image and the Go modules in the `manager` binary, including indirect ones.
+
+- **Blocks:** any HIGH or CRITICAL CVE that has a fix. On a pull request the check fails. On a release, nothing is published.
+- **Does not block:** CVEs with no fix, and lower severities.
+- **Also blocks:** a scan that cannot run, for example when the vulnerability database download fails. Re-run the job.
+
+Results show up in the job summary of the workflow run, and under **Security → Code scanning** in GitHub.
+
+Most findings are in Go modules. To fix one, run `go get <module>@<fixed version>` and `go mod tidy`, then `make test` and `make lint`.
+
+### Skipping a CVE
+
+If a CVE cannot be fixed right away (for example, there is no fixed version yet), add it to `.trivyignore.yaml`:
+
+```yaml
+vulnerabilities:
+  - id: CVE-2026-12345
+    statement: No fixed version of the module yet. Tracked in INTROPY-123.
+    expired_at: 2027-01-31
+```
+
+- `statement` says why we skip it and where the fix is tracked.
+- `expired_at` is at most 45 days ahead. After that date the CVE blocks again.
+- The entry is reviewed like any other change.
 
 ## License
 
