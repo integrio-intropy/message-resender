@@ -150,6 +150,23 @@ make run               # Run locally (uses current kubeconfig context)
 
 Tests use **Ginkgo + Gomega** (BDD style). Check `suite_test.go` for setup.
 
+## Releases
+
+Only admins release, by pushing a version tag (`vX.Y.Z` from `main`, or `vX.Y.Z-rc.N` from any branch). **Agents never create, push or delete tags, and never create GitHub releases.** See [Releasing](README.md#releasing) for the process.
+
+The release workflow creates the GitHub release itself as its last step. Using "Publish release" in the GitHub UI does not start a release. Images in `harbor.intropy.io` come only from the release workflow. The commands under [Deployment Workflow](#deployment-workflow) are for development clusters.
+
+## CVE scan
+
+Every PR, every push to `main` and every release scans the image with Trivy. The scan fails on any HIGH or CRITICAL CVE that has a fix. A failed scan blocks the release. See [Vulnerability scanning](README.md#vulnerability-scanning).
+
+When the scan fails:
+
+1. Fix the CVE if you can. For Go modules, that is usually `go get <module>@<fixed version>` followed by `go mod tidy`. Then run `make test` and `make lint`. Check that `go get` did not downgrade another module that was bumped for a CVE.
+2. If it cannot be fixed right away, add an entry to `.trivyignore.yaml` with a `statement` (why, and where the fix is tracked) and an `expired_at` date at most 45 days ahead. Never add an entry without an expiry date. A maintainer must approve it in review.
+
+When you change the scan, change it in `.github/actions/trivy-scan/action.yml`, so CI and release stay the same. The same action is used in idempotency-service and business-incident-service, so keep the copies in sync until it moves to a shared repo. Trivy is pinned by version and checksum. Do not replace it with `aquasecurity/trivy-action` or `setup-trivy`, and pin any new third-party action by commit SHA.
+
 ## Deployment Workflow
 
 ```bash
