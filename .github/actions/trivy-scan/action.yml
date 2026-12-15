@@ -1,0 +1,109 @@
+name: Trivy image scan
+description: >-
+  Scans an image tarball for HIGH and CRITICAL CVEs that have a fix.
+  Fails if any are found, or if the scan itself fails.
+  This is the only place the scan is defined, so CI and release scan the same way.
+
+inputs:
+  image-archive:
+    description: Path to an image tarball created by `docker save` or buildx `type=docker`.
+    required: true
+  ignore-file:
+    description: Trivy ignore file. Every entry needs a statement and an expired_at date.
+    default: .trivyignore.yaml
+  upload-sarif:
+    description: Upload the results to GitHub code scanning. Skipped on PRs from forks.
+    default: "true"
+  sarif-category:
+    description: Code scanning category. Use one per image, or the uploads overwrite each other.
+    default: trivy-image
+
+runs:
+  using: composite
+  steps:
+    # Installed from the release tarball and checked against a pinned checksum,
+    # instead of trivy-action/setup-trivy. Their tags were compromised in March 2026
+    # (GHSA-69fq-xp46-6x23). To upgrade, take the new checksum from
+    # trivy_<version>_checksums.txt in the Trivy release.
+    - name: Install Trivy
+      shell: bash
+      env:
+        TRIVY_VERSION: 0.77.0
+        TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+      run: |
+        set -euo pipefail
+        dir="${RUNNER_TEMP}/trivy-bin"
+        archive="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+        mkdir -p "$dir"
+        curl -fsSL --retry 3 -o "$dir/$archive" \
+          "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/${archive}"
+        echo "${TRIVY_SHA256}  $dir/$archive" | sha256sum --check --strict
+        tar -xzf "$dir/$archive" -C "$dir" trivy
+        echo "$dir" >> "$GITHUB_PATH"
+
+    # Scans once to JSON. The table and the SARIF report are converted from it.
+    # Downloads the vulnerability database, which is not cached: every run
+    # uses a fresh database. Exit code 10 means findings. Any other non-zero
+    # code is a scanner error. Both stop the release, in the next step.
+    - name: Scan image
+      id: scan
+      shell: bash
+      env:
+        IMAGE_ARCHIVE: ${{ inputs.image-archive }}
+        IGNORE_FILE: ${{ inputs.ignore-file }}
+      run: |
+        set -uo pipefail
+        trivy image --input "$IMAGE_ARCHIVE" \
+          --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+          --ignorefile "$IGNORE_FILE" \
+          --format json --output "${RUNNER_TEMP}/trivy.json" --exit-code 10
+        echo "status=$?" >> "$GITHUB_OUTPUT"
+
+    - name: Check for fixable HIGH and CRITICAL CVEs
+      shell: bash
+      env:
+        SCAN_STATUS: ${{ steps.scan.outputs.status }}
+        IGNORE_FILE: ${{ inputs.ignore-file }}
+      run: |
+        set -uo pipefail
+        status="$SCAN_STATUS"
+        report="${RUNNER_TEMP}/trivy.txt"
+        if [ "$status" = 0 ] || [ "$status" = 10 ]; then
+          trivy convert "${RUNNER_TEMP}/trivy.json" --quiet \
+            --scanners vuln --severity HIGH,CRITICAL --table-mode summary,detailed \
+            --format table --output "$report" || status=1
+          trivy convert "${RUNNER_TEMP}/trivy.json" --quiet \
+            --format sarif --output "${RUNNER_TEMP}/trivy.sarif" || status=1
+          [ -f "$report" ] && cat "$report"
+        fi
+
+        {
+          case "$status" in
+            0)  echo "## ✅ No fixable HIGH or CRITICAL CVEs" ;;
+            10) echo "## ❌ Fixable HIGH or CRITICAL CVEs found"
+                echo
+                echo "Fix them (usually by updating the base image or a package), or add a temporary entry to \`$IGNORE_FILE\`." ;;
+            *)  echo "## ❌ The scan failed (exit code $status)"
+                echo
+                echo "The image was not checked, so it must not be released. See the job log." ;;
+          esac
+          if [ -s "$report" ]; then
+            echo
+            echo '```'
+            cat "$report"
+            echo '```'
+          fi
+        } >> "$GITHUB_STEP_SUMMARY"
+
+        exit "$status"
+
+    - name: Upload results to GitHub code scanning
+      if: >-
+        always()
+        && inputs.upload-sarif == 'true'
+        && (steps.scan.outputs.status == '0' || steps.scan.outputs.status == '10')
+        && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+      with:
+        sarif_file: ${{ runner.temp }}/trivy.sarif
+        category: ${{ inputs.sarif-category }}
