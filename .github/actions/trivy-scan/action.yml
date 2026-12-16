@@ -51,13 +51,17 @@ runs:
       env:
         IMAGE_ARCHIVE: ${{ inputs.image-archive }}
         IGNORE_FILE: ${{ inputs.ignore-file }}
+      # GitHub runs this with bash -e, so the exit code is caught with || instead
+      # of read from $? afterwards. Otherwise exit code 10 stops the step here and
+      # the next step never prints which CVEs were found.
       run: |
         set -uo pipefail
+        status=0
         trivy image --input "$IMAGE_ARCHIVE" \
           --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
           --ignorefile "$IGNORE_FILE" \
-          --format json --output "${RUNNER_TEMP}/trivy.json" --exit-code 10
-        echo "status=$?" >> "$GITHUB_OUTPUT"
+          --format json --output "${RUNNER_TEMP}/trivy.json" --exit-code 10 || status=$?
+        echo "status=$status" >> "$GITHUB_OUTPUT"
 
     - name: Check for fixable HIGH and CRITICAL CVEs
       shell: bash
