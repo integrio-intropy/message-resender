@@ -152,7 +152,7 @@ Tests use **Ginkgo + Gomega** (BDD style). Check `suite_test.go` for setup.
 
 ## Releases
 
-Admins release by pushing a version tag (`vX.Y.Z` from `main`, or `vX.Y.Z-rc.N` from any branch). The auto-release workflow also pushes patch tags, but only when every commit since the last release is a Renovate update that is safe to ship. **Agents never create, push or delete tags, and never create GitHub releases.** See [Releasing](README.md#releasing) and [Automatic patch releases](README.md#automatic-patch-releases).
+Admins release by pushing a version tag (`vX.Y.Z` from `main`, or `vX.Y.Z-rc.N` from any branch). The auto-release workflow also pushes patch tags, but only when every commit since the last release is a Renovate update. Our own commits always need an admin release. **Agents never create, push or delete tags, and never create GitHub releases.** See [Releasing](README.md#releasing) and [Automatic patch releases](README.md#automatic-patch-releases).
 
 The release workflow creates the GitHub release itself as its last step. Using "Publish release" in the GitHub UI does not start a release. Images in `harbor.intropy.io` come only from the release workflow. The commands under [Deployment Workflow](#deployment-workflow) are for development clusters.
 
@@ -160,10 +160,11 @@ The release workflow creates the GitHub release itself as its last step. Using "
 
 Renovate opens dependency PRs. See [Dependency updates](README.md#dependency-updates).
 
-- The commit type of a Renovate update decides whether it is released automatically: `fix(deps)` ships, `chore(deps)` and `ci(deps)` do not, and anything else needs an admin. If you change `renovate.json`, keep that mapping, and keep `.github/scripts/auto-release-check.sh` in step with it.
+- Every Renovate update that ships is `fix(deps)`, also minor and major ones: the type describes our change, not the size of the dependency's version jump. `chore(deps)` and `ci(deps)` do not ship. If you change `renovate.json`, keep that mapping, and keep `.github/scripts/auto-release-check.sh` in step with it.
+- If you push a fix to a Renovate PR, the squash commit gets your `Co-authored-by` line and the next release needs an admin. That is intended.
 - The Go version lives in `go.mod`. Do not add `go-version:` to workflows. Use `go-version-file: go.mod`, and keep the `golang` image in the `Dockerfile` on the same version.
 - Tool versions in the `Makefile` have `# renovate:` comments. Keep the comment directly above the version when you edit it. `GOLANGCI_LINT_VERSION` and `version` in `.custom-gcl.yml` must match.
-- `.github/scripts/auto-release-check.sh` and `.github/workflows/auto-release.yml` are the same in idempotency-service and business-incident-service. Keep the copies in sync.
+- `.github/scripts/auto-release-check.sh` and `.github/workflows/auto-release.yml` are copied to idempotency-service and business-incident-service. Keep the copies in sync.
 - Test the auto-release script against a throwaway repo before you change it. A wrong decision publishes a release.
 
 ## CVE scan

@@ -4,9 +4,11 @@
 # Usage: auto-release-check.sh [ref]   (default: HEAD)
 #
 # Looks at every non-merge commit since the last stable tag (vX.Y.Z) reachable
-# from the ref. A release is allowed only when every commit is by a bot author
-# and is a fix(deps), chore(deps) or ci(deps) commit, and at least one is
-# fix(deps). Anything else is left to an admin.
+# from the ref. A release is allowed only when every commit is a Renovate
+# update: by a bot author, a fix(deps), chore(deps) or ci(deps) commit, and
+# with no co-author who is not a bot. At least one must be fix(deps).
+# Renovate PRs that a person merged count too, because they were reviewed.
+# Any commit of our own is left to an admin.
 #
 # Environment:
 #   BOT_AUTHORS   extended regex of bot author names (default: renovate\[bot\])
@@ -29,6 +31,7 @@ out="${GITHUB_OUTPUT:-/dev/null}"
 
 allowed='^(fix|chore|ci)\(deps\): '
 ships='^fix\(deps\): '
+# Older configs typed minor and major updates feat(deps). They still notify.
 bot_ships='^(fix|feat)\(deps\)!?: '
 
 sha=$(git rev-parse --verify "${ref}^{commit}")
@@ -49,11 +52,22 @@ shipping=0
 bot_pending=0
 reasons=()
 
-while IFS=$'\x1f' read -r hash author subject; do
+while IFS=$'\x1f' read -r hash author subject coauthors; do
   [[ -z "$hash" ]] && continue
   short="${hash:0:7}"
   is_bot=false
   [[ "$author" =~ ^(${bot_authors})$ ]] && is_bot=true
+
+  # Squash-merging a Renovate PR that a person pushed to adds that person as
+  # Co-authored-by. Their change has not been released by anyone.
+  people=()
+  while IFS= read -r co; do
+    co="${co%%<*}"
+    co="${co%"${co##*[![:space:]]}"}"
+    co="${co#"${co%%[![:space:]]*}"}"
+    [[ -z "$co" || "$co" =~ ^(${bot_authors})$ ]] && continue
+    people+=("$co")
+  done < <(tr '\035' '\n' <<< "$coauthors")
 
   if [[ "$is_bot" == true && "$subject" =~ $bot_ships ]]; then
     bot_pending=$((bot_pending + 1))
@@ -61,17 +75,23 @@ while IFS=$'\x1f' read -r hash author subject; do
 
   if [[ "$is_bot" != true ]]; then
     blocked=$((blocked + 1))
-    lines+=("- ❌ \`$short\` $subject ($author): not a bot commit")
+    lines+=("- ❌ \`$short\` $subject ($author): not a Renovate update")
   elif [[ ! "$subject" =~ $allowed ]]; then
     blocked=$((blocked + 1))
-    lines+=("- ❌ \`$short\` $subject ($author): needs review before release")
+    lines+=("- ❌ \`$short\` $subject ($author): not a fix(deps), chore(deps) or ci(deps) commit")
+  elif [[ ${#people[@]} -gt 0 ]]; then
+    blocked=$((blocked + 1))
+    printf -v who '%s, ' "${people[@]}"
+    lines+=("- ❌ \`$short\` $subject ($author): also changed by ${who%, }")
   elif [[ "$subject" =~ $ships ]]; then
     shipping=$((shipping + 1))
     lines+=("- ✅ \`$short\` $subject ($author)")
   else
     lines+=("- ➖ \`$short\` $subject ($author): does not ship")
   fi
-done < <(git log --no-merges --reverse --format='%H%x1f%an%x1f%s' "${last}..${sha}")
+done < <(git log --no-merges --reverse \
+  --format='%H%x1f%an%x1f%s%x1f%(trailers:key=Co-authored-by,valueonly,separator=%x1d)' \
+  "${last}..${sha}")
 
 if git rev-parse -q --verify "refs/tags/${next}" >/dev/null; then
   blocked=$((blocked + 1))

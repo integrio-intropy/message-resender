@@ -1,9 +1,10 @@
 name: Auto-release
 
 # Every Monday, after Renovate's automerges, tag the next patch version when
-# everything on main since the last stable release is a Renovate fix that
-# ships. The tag starts the release workflow. Anything else is left to an
-# admin, with a release-needed issue when Renovate updates are waiting.
+# everything on main since the last stable release is a Renovate update and at
+# least one of them ships. The tag starts the release workflow. Our own commits
+# are left to an admin, with a release-needed issue when Renovate updates are
+# waiting behind them.
 # See "Automatic patch releases" in the README.
 
 on:
@@ -72,6 +73,7 @@ jobs:
 
       # One open issue at a time. It is updated when new commits land and
       # closed by the release workflow after the next stable release.
+      # RELEASE_ASSIGNEES is a comma-separated list of GitHub user names.
       - name: Open or update release-needed issue
         if: steps.check.outputs.notify == 'true' && inputs.dry-run != true
         env:
@@ -79,20 +81,31 @@ jobs:
           GH_REPO: ${{ github.repository }}
           REPORT_FILE: ${{ runner.temp }}/report.md
           SHA: ${{ steps.check.outputs.sha }}
+          ASSIGNEES: ${{ vars.RELEASE_ASSIGNEES }}
         run: |
           set -euo pipefail
           marker="<!-- auto-release head: ${SHA} -->"
           body="$(cat "$REPORT_FILE")
 
-          Renovate updates are waiting, but they cannot be released automatically. An admin tags the release, see [Releasing](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/main/README.md#releasing). This issue closes when the next stable release is published.
+          Renovate updates are waiting behind changes of our own, so they cannot be released automatically. An admin tags the release, see [Releasing](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/main/README.md#releasing). This issue closes when the next stable release is published.
 
           ${marker}"
           gh label create release-needed --force --color FBCA04 \
             --description "Renovate updates are waiting for a manual release"
           issue=$(gh issue list --label release-needed --state open --json number --jq '.[0].number // empty')
           if [ -z "$issue" ]; then
-            gh issue create --title "Release needed: Renovate updates are waiting" --label release-needed --body "$body"
+            url=$(gh issue create --title "Release needed: Renovate updates are waiting" --label release-needed --body "$body")
+            issue="${url##*/}"
           elif ! gh issue view "$issue" --json body --jq .body | grep -qF "$marker"; then
             gh issue edit "$issue" --body "$body"
             gh issue comment "$issue" --body "New commits on main since the last check. The list above is updated."
+          else
+            exit 0
           fi
+          # One at a time, so one user name without access does not stop the rest.
+          IFS=', ' read -ra logins <<< "$ASSIGNEES"
+          for login in "${logins[@]}"; do
+            login="${login#@}"
+            [ -z "$login" ] && continue
+            gh issue edit "$issue" --add-assignee "$login" || echo "::warning::Could not assign ${login} to #${issue}."
+          done
