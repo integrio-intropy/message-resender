@@ -53,6 +53,11 @@
       "separateMinorPatch": true
     },
     {
+      "description": "Kubernetes modules are v0.x. Old tags like k8s.io/client-go v11 (2019) look like majors but are not.",
+      "matchPackageNames": ["k8s.io/api", "k8s.io/apimachinery", "k8s.io/client-go", "k8s.io/apiextensions-apiserver", "sigs.k8s.io/controller-runtime"],
+      "allowedVersions": "/^v0\\./"
+    },
+    {
       "description": "Go toolchain: the go directive in go.mod (CI reads it) and the builder image.",
       "matchDepNames": ["go", "golang"],
       "groupName": "go",
