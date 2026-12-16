@@ -1,0 +1,98 @@
+name: Auto-release
+
+# Every Monday, after Renovate's automerges, tag the next patch version when
+# everything on main since the last stable release is a Renovate fix that
+# ships. The tag starts the release workflow. Anything else is left to an
+# admin, with a release-needed issue when Renovate updates are waiting.
+# See "Automatic patch releases" in the README.
+
+on:
+  schedule:
+    - cron: '0 9 * * 1' # Monday 09:00 UTC: 10:00 in Stockholm in winter, 11:00 in summer
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Only report what would happen. Do not tag or touch issues.
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  auto-release:
+    name: Tag patch release
+    runs-on: ubuntu-latest
+    # Holds the release app's key. The environment only allows main and v*
+    # tags, so a workflow on another branch cannot read the key and push tags.
+    environment: release
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check commits since the last release
+        id: check
+        env:
+          BOT_AUTHORS: ${{ vars.BOT_AUTHORS || 'renovate\[bot\]' }}
+          REPORT_FILE: ${{ runner.temp }}/report.md
+        run: |
+          .github/scripts/auto-release-check.sh HEAD
+          cat "$REPORT_FILE" >> "$GITHUB_STEP_SUMMARY"
+
+      # Tags pushed with GITHUB_TOKEN do not start other workflows, and the
+      # tags ruleset only lets admins and the release app create tags.
+      - name: Create release app token
+        id: app-token
+        if: steps.check.outputs.decision == 'release' && inputs.dry-run != true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Push tag
+        if: steps.check.outputs.decision == 'release' && inputs.dry-run != true
+        env:
+          TOKEN: ${{ steps.app-token.outputs.token }}
+          TAG: ${{ steps.check.outputs.next }}
+          SHA: ${{ steps.check.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git tag "$TAG" "$SHA"
+          git push "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "refs/tags/${TAG}"
+          echo "Tagged ${TAG}. The release workflow takes it from here." >> "$GITHUB_STEP_SUMMARY"
+
+      # One open issue at a time. It is updated when new commits land and
+      # closed by the release workflow after the next stable release.
+      - name: Open or update release-needed issue
+        if: steps.check.outputs.notify == 'true' && inputs.dry-run != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REPORT_FILE: ${{ runner.temp }}/report.md
+          SHA: ${{ steps.check.outputs.sha }}
+        run: |
+          set -euo pipefail
+          marker="<!-- auto-release head: ${SHA} -->"
+          body="$(cat "$REPORT_FILE")
+
+          Renovate updates are waiting, but they cannot be released automatically. An admin tags the release, see [Releasing](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/blob/main/README.md#releasing). This issue closes when the next stable release is published.
+
+          ${marker}"
+          gh label create release-needed --force --color FBCA04 \
+            --description "Renovate updates are waiting for a manual release"
+          issue=$(gh issue list --label release-needed --state open --json number --jq '.[0].number // empty')
+          if [ -z "$issue" ]; then
+            gh issue create --title "Release needed: Renovate updates are waiting" --label release-needed --body "$body"
+          elif ! gh issue view "$issue" --json body --jq .body | grep -qF "$marker"; then
+            gh issue edit "$issue" --body "$body"
+            gh issue comment "$issue" --body "New commits on main since the last check. The list above is updated."
+          fi

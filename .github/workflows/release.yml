@@ -179,6 +179,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      issues: write
     steps:
       - name: Create release
         env:
@@ -189,3 +190,14 @@ jobs:
           args=(--repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes)
           [ "$PRERELEASE" = "true" ] && args+=(--prerelease)
           gh release create "$GITHUB_REF_NAME" "${args[@]}"
+
+      # Opened by the auto-release workflow when Renovate updates wait for an admin.
+      - name: Close release-needed issue
+        if: needs.validate.outputs.prerelease == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for n in $(gh issue list --repo "$GITHUB_REPOSITORY" --label release-needed --state open --json number --jq '.[].number'); do
+            gh issue close "$n" --repo "$GITHUB_REPOSITORY" --comment "Released in ${GITHUB_REF_NAME}."
+          done
