@@ -1,0 +1,146 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Weekly dependency updates. The commit type of each update decides whether the weekly auto-release may ship it: fix(deps) ships, chore(deps) and ci(deps) do not block, anything else needs an admin.",
+  "extends": [
+    "config:recommended",
+    "docker:pinDigests",
+    "helpers:pinGitHubActionDigestsToSemver",
+    "customManagers:makefileVersions"
+  ],
+  "timezone": "Europe/Stockholm",
+  "schedule": ["* 0-5 * * 1"],
+  "enabledManagers": ["gomod", "dockerfile", "github-actions", "custom.regex"],
+  "customManagers": [
+    {
+      "description": "golangci-lint version for the custom build with plugins. Same version as GOLANGCI_LINT_VERSION in the Makefile.",
+      "customType": "regex",
+      "managerFilePatterns": ["/(^|/)\\.custom-gcl\\.yml$/"],
+      "matchStrings": ["(?m)^version: (?<currentValue>v\\S+)"],
+      "depNameTemplate": "github.com/golangci/golangci-lint/v2",
+      "datasourceTemplate": "go"
+    }
+  ],
+  "postUpdateOptions": ["gomodTidy", "gomodUpdateImportPaths"],
+  "labels": ["dependencies"],
+  "semanticCommits": "enabled",
+  "semanticCommitScope": "deps",
+  "automergeStrategy": "squash",
+  "prHourlyLimit": 0,
+  "prConcurrentLimit": 10,
+  "minimumReleaseAge": "3 days",
+  "configMigration": true,
+  "osvVulnerabilityAlerts": true,
+  "dependencyDashboard": {
+    "osvVulnerabilitySummary": "unresolved"
+  },
+  "vulnerabilityAlerts": {
+    "labels": ["dependencies", "security"]
+  },
+  "major": {
+    "dependencyDashboardApproval": true
+  },
+  "packageRules": [
+    {
+      "description": "Direct Go modules. Shipped in the manager binary.",
+      "matchManagers": ["gomod"],
+      "groupName": "go modules",
+      "separateMinorPatch": true
+    },
+    {
+      "description": "Kubernetes libraries move together. A minor update (0.37 to 0.38) is a new Kubernetes version.",
+      "matchPackageNames": ["k8s.io/*", "sigs.k8s.io/controller-runtime"],
+      "groupName": "kubernetes",
+      "separateMinorPatch": true
+    },
+    {
+      "description": "Kubernetes modules are v0.x. Old tags like k8s.io/client-go v11 (2019) look like majors but are not.",
+      "matchPackageNames": ["k8s.io/api", "k8s.io/apimachinery", "k8s.io/client-go", "k8s.io/apiextensions-apiserver", "sigs.k8s.io/controller-runtime"],
+      "allowedVersions": "/^v0\\./"
+    },
+    {
+      "description": "Go toolchain: the go directive in go.mod (CI reads it) and the builder image.",
+      "matchDepNames": ["go", "golang"],
+      "groupName": "go",
+      "separateMinorPatch": true
+    },
+    {
+      "description": "Raise the go directive with the builder image. Without this Renovate keeps it, because it is a minimum version.",
+      "matchDatasources": ["golang-version"],
+      "rangeStrategy": "bump"
+    },
+    {
+      "description": "Runtime base image. Digest updates are usually CVE fixes.",
+      "matchManagers": ["dockerfile"],
+      "matchDepNames": ["gcr.io/distroless/*"],
+      "groupName": "base images"
+    },
+    {
+      "description": "Shipped: patch and digest updates are fixes, automerge them and let the weekly job release them.",
+      "matchManagers": ["gomod", "dockerfile"],
+      "matchUpdateTypes": ["patch", "digest"],
+      "semanticCommitType": "fix",
+      "automerge": true
+    },
+    {
+      "description": "Shipped: minor updates need review and an admin release.",
+      "matchManagers": ["gomod", "dockerfile"],
+      "matchUpdateTypes": ["minor"],
+      "semanticCommitType": "feat"
+    },
+    {
+      "description": "Shipped: major updates need review and an admin release.",
+      "matchManagers": ["gomod", "dockerfile"],
+      "matchUpdateTypes": ["major"],
+      "commitMessagePrefix": "feat(deps)!:"
+    },
+    {
+      "description": "golang.org/x modules never release patches. Their minor updates are fixes.",
+      "matchPackageNames": ["golang.org/x/*"],
+      "matchUpdateTypes": ["minor"],
+      "semanticCommitType": "fix",
+      "automerge": true
+    },
+    {
+      "description": "Test dependencies. Not in the manager binary, never released.",
+      "matchPackageNames": ["github.com/onsi/ginkgo/v2", "github.com/onsi/gomega"],
+      "groupName": "test dependencies",
+      "semanticCommitType": "chore"
+    },
+    {
+      "description": "Dev tools in the Makefile and .custom-gcl.yml. Not shipped, never released.",
+      "matchManagers": ["custom.regex"],
+      "groupName": "dev tools",
+      "semanticCommitType": "chore"
+    },
+    {
+      "description": "GitHub Actions. Not shipped, never released.",
+      "matchManagers": ["github-actions"],
+      "groupName": "github actions",
+      "semanticCommitType": "ci"
+    },
+    {
+      "description": "Not shipped: automerge test dependencies except majors.",
+      "matchPackageNames": ["github.com/onsi/ginkgo/v2", "github.com/onsi/gomega"],
+      "matchUpdateTypes": ["patch", "minor"],
+      "automerge": true
+    },
+    {
+      "description": "Not shipped: automerge dev tools and actions except majors. CI (lint, verify-manifests, test) has to pass.",
+      "matchManagers": ["custom.regex", "github-actions"],
+      "matchUpdateTypes": ["patch", "minor", "digest"],
+      "automerge": true
+    },
+    {
+      "description": "Pinning to a digest changes nothing that ships. One PR, reviewed by a person.",
+      "matchUpdateTypes": ["pin", "pinDigest"],
+      "groupName": "pin dependencies",
+      "semanticCommitType": "chore",
+      "automerge": false
+    },
+    {
+      "description": "Image digests and Go versions have no reliable release timestamp. Do not hold them back.",
+      "matchDepNames": ["go", "golang", "gcr.io/distroless/*"],
+      "minimumReleaseAge": null
+    }
+  ]
+}
