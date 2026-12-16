@@ -267,9 +267,40 @@ After changing the CRD, copy `config/crd/bases/` to `charts/message-resender/crd
 
 AI coding agents: see [AGENTS.md](AGENTS.md). `CLAUDE.md` points to it.
 
+## Dependency updates
+
+[Renovate](https://docs.renovatebot.com) (the Mend-hosted app) keeps dependencies up to date. The configuration is in [`renovate.json`](renovate.json).
+
+- It runs on Monday mornings (Europe/Stockholm) and only targets `main`.
+- It updates direct Go modules, the Go version, the base image, the tool versions in the `Makefile` and `.custom-gcl.yml`, and GitHub Actions. The images and actions are pinned by digest. It does not touch the devcontainer, `config/`, the chart or Trivy.
+- Indirect Go modules (`// indirect`) only get security updates.
+- The Go version lives in `go.mod`. CI and release read it from there (`go-version-file`), and Renovate updates `go.mod` and the `golang` builder image together.
+- A new version must be at least 3 days old. The Go version, base images and security fixes do not wait.
+- Security fixes skip the schedule and get the `security` label.
+
+Updates are grouped, and the commit type says whether the update ships:
+
+| Group | Patch and digest | Minor | Major |
+|---|---|---|---|
+| Go (`go.mod` go directive, builder image) | `fix(deps)`, automerged | `feat(deps)`, review | `feat(deps)!`, review |
+| Kubernetes (`k8s.io/*`, `controller-runtime`) | `fix(deps)`, automerged | `feat(deps)`, review | `feat(deps)!`, review |
+| Go modules (other direct modules) | `fix(deps)`, automerged | `feat(deps)`, review | `feat(deps)!`, review |
+| Base images (distroless) | `fix(deps)`, automerged | | |
+| Test dependencies (ginkgo, gomega) | `chore(deps)`, automerged | `chore(deps)`, automerged | `chore(deps)`, review |
+| Dev tools (kustomize, controller-gen, golangci-lint) | `chore(deps)`, automerged | `chore(deps)`, automerged | `chore(deps)`, review |
+| GitHub Actions | `ci(deps)`, automerged | `ci(deps)`, automerged | `ci(deps)`, review |
+
+`golang.org/x/*` modules never release patches, so their minor updates count as fixes: `fix(deps)`, automerged.
+
+Major updates get a PR only after someone ticks them in the Dependency Dashboard issue. Automerge waits for the required checks on `main`. Renovate cannot run `make manifests`. If an update changes generated files, `verify-manifests` fails and the PR needs a person.
+
+Keep the PR title when you merge a Renovate PR. The [automatic patch release](#automatic-patch-releases) reads it.
+
 ## Releasing
 
-Only admins can release. A release starts when an admin pushes a version tag:
+A release starts when a version tag is pushed. Admins push tags by hand. The auto-release workflow pushes patch tags for Renovate fixes, see [Automatic patch releases](#automatic-patch-releases).
+
+To release by hand (admins only):
 
 ```sh
 git checkout main && git pull
@@ -289,7 +320,7 @@ The release workflow runs these steps in order. Each step runs only if the one b
 3. **Build and scan** the image. The release stops here if the image has a fixable HIGH or CRITICAL CVE.
 4. **Push the image** `harbor.intropy.io/platform/message-resender:1.2.0`. Final releases also move `latest`.
 5. **Push the Helm chart** `message-resender` version `1.2.0` to `oci://harbor.intropy.io/platform-charts`.
-6. **Create the GitHub release** with generated release notes. Release candidates are marked as pre-releases.
+6. **Create the GitHub release** with generated release notes. Release candidates are marked as pre-releases. A final release also closes the open `release-needed` issue.
 
 Nothing is published until the scan has passed. The image pushed in step 4 is the image scanned in step 3.
 
@@ -310,6 +341,30 @@ If the release stops before step 4, nothing has been published. Only the tag exi
   ```
 
 If it stops after step 4, the image was already published. Release the next version instead of reusing the tag.
+
+### Automatic patch releases
+
+The auto-release workflow runs every Monday at 09:00 UTC, after Renovate's automerges. It looks at every commit on `main` since the last stable tag (`vX.Y.Z`; release candidates do not count) and decides:
+
+| Commits since the last release | Result |
+|---|---|
+| All by Renovate, all `fix(deps)`, `chore(deps)` or `ci(deps)`, at least one `fix(deps)` | Tags the next patch version. The release workflow does the rest. |
+| All by Renovate, only `chore(deps)` and `ci(deps)` | Nothing. Nothing that ships has changed. |
+| Anything else, for example a commit by a person or a `feat(deps)` update | Nothing is tagged. If Renovate updates that ship are waiting, it opens a `release-needed` issue (or updates the open one). An admin releases by hand. |
+
+The job summary of each run lists the commits and the decision. To check by hand, run the workflow from the Actions tab. It runs as a dry run unless you untick **dry-run**.
+
+The workflow needs:
+
+| Name | Kind | Value |
+|---|---|---|
+| `RELEASE_APP_CLIENT_ID` | Variable | Client ID of the release GitHub App |
+| `RELEASE_APP_PRIVATE_KEY` | Secret in the `release` environment | Private key of the release GitHub App |
+| `BOT_AUTHORS` | Variable (optional) | Extended regex of bot author names. Default `renovate\[bot\]`. |
+
+The `release` environment only allows the `main` branch and `v*` tags. A workflow on any other branch cannot read its secrets.
+
+The release app has only **Contents: write** and is a bypass actor on the `tags` ruleset. Tags pushed with the workflow's own `GITHUB_TOKEN` would not start the release workflow.
 
 ## Vulnerability scanning
 
