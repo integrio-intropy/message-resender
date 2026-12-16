@@ -23,7 +23,7 @@ env:
   IMAGE: harbor.intropy.io/platform/message-resender
   CHART_REPO: oci://harbor.intropy.io/platform-charts
   CHART_PATH: charts/message-resender
-  GO_VERSION: "1.27.4"
+  GO_VERSION: "1.27.5"
 
 jobs:
   validate:
